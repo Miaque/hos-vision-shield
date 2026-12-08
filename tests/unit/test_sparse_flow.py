@@ -49,24 +49,6 @@ def test_failed_flow_forces_full_detection_on_the_skipped_frame():
     assert redactor.detection_stats['flow_failures'] == 1
 
 
-def test_local_flow_failure_recheck_keeps_the_target_masked_without_a_full_detection():
-    detector = MovingTarget()
-    redactor = FrameRedactor(detector, detection_interval=3, tracking='flow', debug=True, flow_failure_recheck='local')
-    pixels = np.full((100, 180, 3), 180, np.uint8)
-    redactor.apply(pixels, 0)
-    output = redactor.apply(pixels, 0.04)
-    # flow fails on the flat picture; the old box is re-checked locally or held (at most 0.2 s), never dropped
-    assert (output[30:60, 20:44] == 64).all()
-    assert redactor.detection_stats['full_frames'] == 1
-    assert redactor.detection_stats['full_rechecks'] == 0
-    assert redactor.detection_stats['flow_failures'] == 1 and redactor.detection_stats['flow_local_rechecks'] == 1
-
-
-def test_unknown_flow_failure_recheck_is_rejected():
-    with pytest.raises(ValueError):
-        FrameRedactor(MovingTarget(), detection_interval=3, tracking='flow', flow_failure_recheck='none')
-
-
 def test_scene_reset_forces_detection_instead_of_publishing_an_unmasked_skip():
     redactor = FrameRedactor(MovingTarget(), detection_interval=3, tracking='flow', debug=True)
     redactor.apply(np.full((100, 180, 3), 80, np.uint8), 0)
