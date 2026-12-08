@@ -27,13 +27,19 @@ class OutputWorker:
     frame N, and blocks (backpressure, no dropping) when encoding falls behind.
     """
 
-    def __init__(self, name="media-output", depth=1):
+    def __init__(self, name="media-output", depth=1, init=None):
         self.queue = Queue(maxsize=depth)
         self.error, self.phase, self.abort = None, "video_encode", False
+        self.init = init
         self.thread = threading.Thread(target=self._run, daemon=True, name=name)
         self.thread.start()
 
     def _run(self):
+        if self.init is not None:
+            try:
+                self.init()  # e.g. make the CUDA context current for NVENC on this thread
+            except BaseException as error:
+                self.error = error
         while True:
             item = self.queue.get()
             if item is None:

@@ -29,6 +29,22 @@ class StreamCleanupError(OSError):
     """A timed-out input reader requires process reclamation before reuse."""
 
 
+def stream_output_worker(config, cuda_device=None):
+    """Optional output thread: encode + pacing + mux of frame N overlap detection of frame N+1.
+
+    CPU path: cpu_output_thread. GPU path: gpu_output_thread. NVENC is opened with current_ctx=1, so the GPU
+    thread first makes the same CUDA device current; only finished NV12 surfaces that own their memory
+    (masked_planes allocates them, DLPack keeps them alive) are queued, at most two at a time.
+    """
+    if config.get("inference_device", "cpu") != "cuda":
+        return OutputWorker("stream-output") if config.get("cpu_output_thread", False) else None
+    if not config.get("gpu_output_thread", False):
+        return None
+    import torch
+
+    return OutputWorker("stream-output-gpu", depth=2, init=lambda: torch.cuda.set_device(cuda_device))
+
+
 class LiveAVClock:
     """在有序读包线程修复两轨时钟，避免原始回退时间阻塞音视频配对。"""
 
@@ -371,11 +387,7 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
 
     reader = threading.Thread(target=read_source, daemon=True)
     reader.start()
-    # CPU only: encode + mux run on one output thread so frame N+1 is detected while frame N encodes.
-    # CUDA frames must stay on the thread that owns the decoder context, so the GPU path keeps the original loop.
-    output_worker = None
-    if config.get("cpu_output_thread", False) and config.get("inference_device", "cpu") != "cuda":
-        output_worker = OutputWorker("stream-output")
+    output_worker = stream_output_worker(config, cuda_device)
     count, origin, previous = 0, None, None
     previous_source, step, clock_offset = None, None, 0
     started = time.monotonic()
@@ -542,7 +554,10 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
             frame_seconds += time.monotonic() - stage
         processing = False
         for output in ready:
-            write_output(output)
+            if output_worker:
+                output_worker.submit(write_output, output)
+            else:
+                write_output(output)
 
     try:
         if trace:
@@ -671,10 +686,6 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
                     report()
                 if stop.is_set():
                     break
-            if output_worker:
-                # Every queued frame is written before the encoder flush; a write error surfaces here.
-                output_worker.close()
-                output_worker.raise_error()
             if delay:
                 if stop.is_set():
                     if trace:
@@ -682,7 +693,12 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
                             trace.update_frame(pending.trace_id, release_reason='stop-without-render')
                     delay.pending.clear()
                 else:
+                    # Lookahead frames released at EOF still go through the output thread, so flush first.
                     release(lambda: delay.flush(reason='eof'), 'lookahead-flush')
+            if output_worker:
+                # Every queued frame is written before the encoder flush; a write error surfaces here.
+                output_worker.close()
+                output_worker.raise_error()
             if video:
                 phase = "encoder_flush"
                 if trace:

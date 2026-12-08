@@ -51,7 +51,7 @@ class LiveDiagnostics:
                     runtime = {'unavailable_reason': type(error).__name__}
         self.runtime = dict(runtime, effective_config={key: config.get(key) for key in (
             'debug', 'stream_diagnostics', 'stream_e0_diagnostics', 'detection_interval', 'tracking', 'redaction_mode',
-            'frame_buffer_size', 'audio_buffer_seconds', 'audio_buffer_bytes', 'stream_output_pacing',
+            'frame_buffer_size', 'audio_buffer_seconds', 'audio_buffer_bytes', 'stream_output_pacing', 'gpu_output_thread',
             'rtsp_connect_timeout', 'rtsp_read_timeout', 'max_bitrate', 'audio_enabled')})
         self.runtime['effective_config']['audio_enabled'] = config.get('audio_enabled', True)
         self.runtime['effective_config']['stream_e0_diagnostics'] = self.e0 is not None
