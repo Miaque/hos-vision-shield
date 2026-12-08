@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     # fast 后端 YOLO 人脸全图输入的最长边；越小越快，远处小脸越容易漏。
     fast_face_side: Annotated[int, Field(ge=320, le=1920)] = 960
     # 文件任务 CPU 编码（libx264）预设：slow 体积最小最慢；检测提速后编码可能成为瓶颈。实时流固定 ultrafast。
+    # CPU 路径把编码和写出放到单独线程，与下一帧的检测并行；遮挡结果和帧顺序不变。GPU 路径不受影响。
+    cpu_output_thread: bool = False
     file_encoder_preset: Literal["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"] = "slow"
     mediamtx_control_url: str = "http://127.0.0.1:9997"
     rtsp_public_base_url: str = "rtsp://127.0.0.1:8554"
