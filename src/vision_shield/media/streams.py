@@ -433,8 +433,20 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
                               **redactor.candidate_timings, **snapshot(detector))} if debug else {})})
         last_stats = now
 
+    def on_output_thread():
+        return output_worker is not None and threading.current_thread() is output_worker.thread
+
+    def set_phase(value):
+        # The output thread keeps its own phase so a failure is reported where it happened, and it never
+        # overwrites the phase of the frame the main thread is processing at the same time.
+        nonlocal phase
+        if on_output_thread():
+            output_worker.phase = value
+        else:
+            phase = value
+
     def mux_video(packet):
-        nonlocal failed_frames, processing, ending, phase, pacing_seconds
+        nonlocal failed_frames, processing, ending, pacing_seconds
         # Capture the encoder clock before mux rescales it (notably FLV milliseconds).
         moment = packet.pts * packet.time_base if packet.pts is not None and packet.time_base is not None else None
         encoded_bytes = packet.size if debug else None
@@ -446,7 +458,7 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
             if moment in trace.encoder:
                 trace.encoder[moment]['encoded_vcl_sha256'] = encoded_vcl_sha256
         if delay and config.get('stream_output_pacing', True) and moment is not None:
-            phase = 'output_pacing'
+            set_phase('output_pacing')
             waiting = time.monotonic() if debug else None
             with diagnostics.operation('output-pacing', packet_source_pts) if diagnostics else nullcontext():
                 allowed = pacer.wait(moment)
@@ -463,9 +475,13 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
                 if flush_mux:
                     flush_mux()
         except Exception as error:
-            failed_frames += 1
-            processing = False
-            ending = failure_details(error, "publish_write", debug=debug)
+            if on_output_thread():
+                # Counted and reported by the main thread when the worker error surfaces there.
+                output_worker.phase = "publish_write"
+            else:
+                failed_frames += 1
+                processing = False
+                ending = failure_details(error, "publish_write", debug=debug)
             raise
         written_at = time.monotonic() if debug else None
         metrics.written(moment, written_at, encoded_bytes=encoded_bytes, encoded_vcl_sha256=encoded_vcl_sha256)
@@ -484,7 +500,7 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
             trace.audio_accepted(record)
 
     def write_output(sample):
-        nonlocal video, audio, transcode_audio, phase, processing, count, last_output_report, encode_seconds
+        nonlocal video, audio, transcode_audio, processing, count, last_output_report, encode_seconds
         output, packets, received_at, source_moment, moment, repaired, decoded_at, processing_at, trace_id = sample
         # `processing` marks the main thread's current frame for failure accounting; the output thread leaves it.
         if output_worker is None:
@@ -493,7 +509,7 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
         stage = time.monotonic() if debug else None
         pacing_before = pacing_seconds
         if video is None:
-            phase = "encoder_initialize"
+            set_phase("encoder_initialize")
             video_options = dict(live=True, device=config.get("inference_device", "cpu"))
             if config.get("max_bitrate") is not None:
                 video_options["max_bitrate"] = config["max_bitrate"]
@@ -509,7 +525,7 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
             raise BufferError("Stream dimensions changed")
         with trace.span('op:audio-process') if trace else nullcontext():
             for packet in packets:
-                phase = "audio_process"
+                set_phase("audio_process")
                 normalized_audio_clock = trace.media_clock(packet) if trace else None
                 packet.pts -= round(origin / packet.time_base)
                 packet.dts -= round(origin / packet.time_base)
@@ -521,7 +537,7 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
                     packet.stream = audio
                     mux_audio(packet, source_moment, normalized_audio_clock)
         published = False
-        phase = "video_encode"
+        set_phase("video_encode")
         metrics.submit(output, received_at, source_moment, timeline_pts=moment, timestamp_repaired=repaired,
                        decoded_at=decoded_at, processing_at=processing_at)
         if trace:
@@ -719,9 +735,11 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
         if trace:
             trace.event('publish_close_completed')
     except Exception as error:
-        failed_frames += int(processing)
+        worker_error = output_worker is not None and error is output_worker.error
+        # A worker error means the frame it was writing failed; the main thread's own frame is not double counted.
+        failed_frames += 1 if worker_error else int(processing)
         if ending is None:
-            if output_worker and error is output_worker.error:
+            if worker_error:
                 ending = failure_details(error, output_worker.phase, debug=debug)
             else:
                 ending = buffer.failure if error is buffer.error else failure_details(error, phase, debug=debug)

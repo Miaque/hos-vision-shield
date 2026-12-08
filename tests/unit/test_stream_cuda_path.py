@@ -20,7 +20,7 @@ from vision_shield.media.plate_lookahead import PendingMask
 @pytest.mark.parametrize("delayed", [False, True])
 @pytest.mark.parametrize("repair", [False, True])
 @pytest.mark.parametrize('debug', [False, True])
-def test_cuda_stream_keeps_device_path_order_clocks_and_fails_closed(monkeypatch, fault, delayed, repair, debug, muted=False, with_audio=False, default_schedule=False, pacing=True, slow_first=False, e0=True, capture=None):
+def test_cuda_stream_keeps_device_path_order_clocks_and_fails_closed(monkeypatch, fault, delayed, repair, debug, muted=False, with_audio=False, default_schedule=False, pacing=True, slow_first=False, e0=True, capture=None, threaded=False):
     source_video = SimpleNamespace(width=64, height=48, codec_context=SimpleNamespace(name="h264"))
     frames = [SimpleNamespace(width=64, height=48, pts=900000 + 3600 * i, time_base=Fraction(1, 90000))
               for i in range(3)]
@@ -31,7 +31,9 @@ def test_cuda_stream_keeps_device_path_order_clocks_and_fails_closed(monkeypatch
     accelerator = object()
 
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
-    monkeypatch.setattr(torch.cuda, "set_device", lambda device: threads.update(selected=device))
+    selected_on = []
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: (threads.update(selected=device),
+                                                                  selected_on.append((device, threading.current_thread().name))))
 
     class Reader:
         streams = SimpleNamespace(video=[source_video], audio=[SimpleNamespace(
@@ -128,7 +130,7 @@ def test_cuda_stream_keeps_device_path_order_clocks_and_fails_closed(monkeypatch
     monkeypatch.setattr(streams.StreamPacer, 'wait', paced_wait)
     config = {**Settings(_env_file=None, debug=debug).model_dump(), "inference_device": "cuda",
               "detection_interval": 3, "tracking": "flow", "stream_output_pacing": pacing,
-              "stream_e0_diagnostics": e0}
+              "stream_e0_diagnostics": e0, "gpu_output_thread": threaded}
     if default_schedule:
         config.pop('detection_interval')
         config.pop('tracking')
@@ -145,6 +147,10 @@ def test_cuda_stream_keeps_device_path_order_clocks_and_fails_closed(monkeypatch
         with pytest.raises(RuntimeError, match=f"{fault} failed"):
             process()
         assert not encoded and not any(event.get("output") for event in events)
+        if fault in ("mask", "encode", "mux"):
+            # Reported where it failed, also when the output thread did the encode/mux.
+            assert events[-1]["stream_end"]["phase"] == {"mask": "frame_process", "encode": "video_encode",
+                                                         "mux": "publish_write"}[fault]
         if fault == "mux" and debug:
             assert events[-1]['stats']['stream']['failed_frames'] == 1
             assert events[-1]['stats']['stream']['encoded_frames'] == 0
@@ -177,6 +183,9 @@ def test_cuda_stream_keeps_device_path_order_clocks_and_fails_closed(monkeypatch
                 assert sample['received_monotonic'] <= sample['decoded_monotonic'] <= sample['processing_monotonic'] <= sample['encoded_monotonic']
         assert events[-1]["video_decoder"] == "h264_nvdec"
         assert events[-1]["video_encoder"] == "h264_nvenc"
+    if threaded and fault != "decode":
+        # NVENC opens with current_ctx=1 on the output thread, so the device must be made current there.
+        assert (2, "stream-output-gpu") in selected_on
     software_mask.assert_not_called()
     if not debug:
         assert all('stream' not in event.get('stats', {}) and 'timings' not in event for event in events)
@@ -185,6 +194,23 @@ def test_cuda_stream_keeps_device_path_order_clocks_and_fails_closed(monkeypatch
         capture.update(events=events, masked=masked, encoded=encoded)
     if fault != "decode":
         assert closed.is_set()
+
+
+@pytest.mark.parametrize("fault", [None, "mask", "encode", "mux"])
+@pytest.mark.parametrize("delayed", [False, True])
+@pytest.mark.parametrize("debug", [False, True])
+def test_gpu_output_thread_keeps_order_clocks_and_fails_closed(monkeypatch, fault, delayed, debug):
+    """GPU_OUTPUT_THREAD=true: same frames, order, clocks and fail-closed behaviour as the serial loop."""
+    test_cuda_stream_keeps_device_path_order_clocks_and_fails_closed(
+        monkeypatch, fault, delayed, False, debug, threaded=True)
+
+
+def test_gpu_output_thread_flushes_lookahead_before_closing_the_worker(monkeypatch):
+    """EOF: lookahead frames still pending must go through the worker before it is closed (no loss, no hang)."""
+    capture = {}
+    test_cuda_stream_keeps_device_path_order_clocks_and_fails_closed(
+        monkeypatch, None, False, False, True, threaded=True, capture=capture)
+    assert capture["encoded"] == [0, 3600, 7200]
 
 
 def test_live_pacing_can_be_disabled_without_changing_masked_output(monkeypatch):

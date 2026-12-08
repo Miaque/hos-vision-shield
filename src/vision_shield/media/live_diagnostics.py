@@ -19,6 +19,8 @@ class LiveDiagnostics:
         self.operation_count = self.slow_count = 0
         self.frame_sequence = 0
         self.lock = Lock()
+        # Stage timers are process-wide; only the thread that runs detection may attribute their deltas.
+        self.owner = get_ident()
         self.timing = getattr(detector, 'stage_times', None)
         self.previous_observer = getattr(self.timing, 'observer', None)
         self.previous_span_observer = getattr(self.timing, 'span_observer', None)
@@ -77,7 +79,8 @@ class LiveDiagnostics:
 
     @contextmanager
     def operation(self, kind, source_pts, *, frame_sequence=None):
-        stages, started = snapshot(self.detector), time.monotonic()
+        own = get_ident() == self.owner
+        stages, started = snapshot(self.detector) if own else {}, time.monotonic()
         if kind == 'process':
             self.frame_sequence += 1
         previous_call = None
@@ -91,8 +94,8 @@ class LiveDiagnostics:
         finally:
             if self.e0:
                 self.e0.context.call = previous_call
-            ended, after = time.monotonic(), snapshot(self.detector)
-            sample = dict(sequence=self.operation_count + 1, kind=kind,
+            ended, after = time.monotonic(), snapshot(self.detector) if own else {}
+            sample = dict(kind=kind,
                           source_pts=None if source_pts is None else str(source_pts),
                           started_monotonic=started, ended_monotonic=ended, seconds=ended - started,
                           stages={key: value - stages.get(key, 0) for key, value in after.items()
@@ -104,17 +107,20 @@ class LiveDiagnostics:
             elif kind.startswith('lookahead'):
                 sample['trigger_source_pts'] = sample.pop('source_pts')
             if kind in ('process', 'render') or ended - started >= .1:
-                self.operations.append(sample)
-                self.operation_count += 1
+                with self.lock:  # the output thread records encode/mux/pacing operations concurrently
+                    sample['sequence'] = self.operation_count + 1
+                    self.operations.append(sample)
+                    self.operation_count += 1
 
     def snapshot(self):
         with self.lock:
             scopes = list(self.slow_scopes)
             slow_count = self.slow_count
+            operations, operation_count = list(self.operations), self.operation_count
         result = dict(mode='live', attempt_id=self.attempt_id, runtime=self.runtime,
                       clock='server_process_monotonic_seconds',
-                      operations=list(self.operations), slow_scopes=scopes,
-                      operations_discarded=self.operation_count - len(self.operations),
+                      operations=operations, slow_scopes=scopes,
+                      operations_discarded=operation_count - len(operations),
                       slow_scopes_discarded=slow_count - len(scopes))
         if self.e0:
             result['e0'] = self.e0.snapshot()

@@ -59,6 +59,9 @@ class OutputWorker:
     def submit(self, handle, sample):
         self.raise_error()
         while True:
+            if not self.thread.is_alive():
+                # A frame submitted after close() would never be written; fail loudly instead of blocking forever.
+                raise RuntimeError(f"{self.thread.name} is closed")
             try:
                 self.queue.put((handle, sample), timeout=0.2)
                 return

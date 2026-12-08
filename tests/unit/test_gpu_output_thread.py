@@ -4,6 +4,7 @@ import io
 import json
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -13,11 +14,17 @@ from vision_shield.media.streams import stream_output_worker
 from vision_shield.media.video import OutputWorker
 
 
-def test_defaults_keep_the_serial_loop_on_both_paths():
+def test_defaults_keep_the_serial_loop_on_both_paths(monkeypatch):
+    # Settings(_env_file=None) still reads process environment variables (the repo .env exports CPU_OUTPUT_THREAD).
+    monkeypatch.delenv("CPU_OUTPUT_THREAD", raising=False)
+    monkeypatch.delenv("GPU_OUTPUT_THREAD", raising=False)
     config = Settings(_env_file=None).model_dump()
-    assert config["gpu_output_thread"] is False
-    assert stream_output_worker(dict(config, inference_device="cpu")) is None
-    assert stream_output_worker(dict(config, inference_device="cuda"), 0) is None
+    assert config["gpu_output_thread"] is False and config["cpu_output_thread"] is False
+    for worker in (stream_output_worker(dict(config, inference_device="cpu")),
+                   stream_output_worker(dict(config, inference_device="cuda"), 0)):
+        if worker is not None:
+            worker.close()
+        assert worker is None
 
 
 def test_flags_only_apply_to_their_own_path():
@@ -62,10 +69,28 @@ def test_init_failure_surfaces_and_skips_all_work():
     assert seen == []
 
 
+class ChunkedSink:
+    """A stdout whose write() yields the GIL between small chunks, like a real pipe write can be interrupted."""
+
+    def __init__(self):
+        self.parts = []
+
+    def write(self, text):
+        for start in range(0, len(text), 16):
+            self.parts.append(text[start:start + 16])
+            time.sleep(0)
+
+    def flush(self):
+        pass
+
+    def getvalue(self):
+        return "".join(self.parts)
+
+
 def test_concurrent_emits_never_interleave(monkeypatch):
     from vision_shield.media import child
 
-    sink = io.StringIO()
+    sink = ChunkedSink()
     monkeypatch.setattr(child.sys, "stdout", sink)
 
     def spam(tag):
@@ -80,3 +105,11 @@ def test_concurrent_emits_never_interleave(monkeypatch):
     lines = sink.getvalue().splitlines()
     assert len(lines) == 1200
     assert all(json.loads(line)["pad"] == "x" * 200 for line in lines)
+
+
+def test_submit_after_close_fails_instead_of_hanging():
+    worker = OutputWorker("closed-test", depth=1)
+    worker.close()
+    with pytest.raises(RuntimeError, match="closed-test is closed"):
+        for value in range(3):
+            worker.submit(lambda sample: None, value)
