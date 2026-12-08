@@ -95,3 +95,19 @@ async def test_store_cadence_defaults_to_every_frame_and_rejects_image_or_invali
     for kind, interval in [('image', 3), ('video', 0), ('video', True), ('stream', 2)]:
         with pytest.raises(ValueError):
             await store.create(kind, 'upload', 'local', detection_interval=interval)
+
+
+@pytest.mark.parametrize('tracking', ['template', 'flow'])
+def test_scene_reset_on_a_skipped_frame_detects_immediately(tracking):
+    detector = MovingTarget()
+    redactor = FrameRedactor(detector, detection_interval=3, tracking=tracking, debug=True)
+    first = np.full((100, 180, 3), 180, np.uint8)
+    detector.box = (20, 30, 44, 60)
+    assert (redactor.apply(first, 0)[30:60, 20:44] == 64).all()
+    # Frame 1 is a skipped frame, but the picture changed completely (scene cut / replay loop point).
+    cut = np.full((100, 180, 3), 40, np.uint8)
+    detector.box = (120, 10, 150, 50)
+    output = redactor.apply(cut, 1 / 25)
+    assert redactor.scene_reset
+    assert (output[10:50, 120:150] == 64).all()
+    assert len(detector.calls) == 2

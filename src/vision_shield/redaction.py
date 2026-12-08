@@ -96,7 +96,9 @@ class FrameRedactor:
         elapsed = moment - self.moment if not reset else 0
         self.previous, self.shape, self.moment = thumbnail, pixels.shape, moment
         # shortcut: new entries can wait two frames; keep interval 1 unless offline quality review passes.
-        detect = self.frame_index % self.detection_interval == 0
+        # A scene reset has just cleared every track, so nothing would cover this picture without a detection.
+        # Flow already detects through its recheck path below; template mode must detect here.
+        detect = self.frame_index % self.detection_interval == 0 or reset and self.tracking != "flow"
         self.frame_index += 1
         if gray is None:
             gray = cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY)
