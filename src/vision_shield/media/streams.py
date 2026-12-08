@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING
 import av
 import httpx
 
-from vision_shield.media.video import add_video, check_streams, check_dimensions, masked_frame
+from vision_shield.media.video import (OutputWorker, abort_on_error, add_video, check_streams, check_dimensions,
+                                       masked_frame)
 from vision_shield.media.stream_metrics import StreamMetrics, vcl_digest
 from vision_shield.media.attempts import failure_details
 from vision_shield.media.plate_lookahead import PlateLookahead
@@ -120,6 +121,8 @@ class LiveAVClock:
 
 
 INPUT_WAIT_TIMEOUT = object()
+
+
 
 
 class StreamBuffer:
@@ -368,6 +371,11 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
 
     reader = threading.Thread(target=read_source, daemon=True)
     reader.start()
+    # CPU only: encode + mux run on one output thread so frame N+1 is detected while frame N encodes.
+    # CUDA frames must stay on the thread that owns the decoder context, so the GPU path keeps the original loop.
+    output_worker = None
+    if config.get("cpu_output_thread", False) and config.get("inference_device", "cpu") != "cuda":
+        output_worker = OutputWorker("stream-output")
     count, origin, previous = 0, None, None
     previous_source, step, clock_offset = None, None, 0
     started = time.monotonic()
@@ -466,7 +474,9 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
     def write_output(sample):
         nonlocal video, audio, transcode_audio, phase, processing, count, last_output_report, encode_seconds
         output, packets, received_at, source_moment, moment, repaired, decoded_at, processing_at, trace_id = sample
-        processing = True
+        # `processing` marks the main thread's current frame for failure accounting; the output thread leaves it.
+        if output_worker is None:
+            processing = True
         output.pts = round((moment - origin) / output.time_base)
         stage = time.monotonic() if debug else None
         pacing_before = pacing_seconds
@@ -519,7 +529,8 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
             emit({"output": True, "output_monotonic": time.monotonic(), "ready": True})
             last_output_report = time.monotonic()
         count += 1
-        processing = False
+        if output_worker is None:
+            processing = False
 
     def release(operation, kind='lookahead-expire', source_pts=None):
         nonlocal frame_seconds, phase, processing
@@ -552,7 +563,8 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
                 from vision_shield.media.stream_e0 import runtime_fingerprint
                 trace.runtime_fingerprint = runtime_fingerprint(diagnostics.runtime)
         with av.open(target, "w", format="flv" if protocol == "rtmp" else "rtsp", options=options,
-                     timeout=(config["rtsp_connect_timeout"], config["rtsp_read_timeout"])) as writer:
+                     timeout=(config["rtsp_connect_timeout"], config["rtsp_read_timeout"])) as writer, \
+                abort_on_error(output_worker):
             flush_mux = getattr(writer, 'flush_mux', None) if protocol == 'rtsp' else None
             if diagnostics:
                 diagnostics.runtime['output_mux_options']['flush_mux'] = bool(flush_mux)
@@ -650,12 +662,19 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
                                            render_completed_monotonic=completed_at)
                     if debug:
                         frame_seconds += time.monotonic() - stage
-                    write_output((output, *metadata))
+                    if output_worker:
+                        output_worker.submit(write_output, (output, *metadata))
+                    else:
+                        write_output((output, *metadata))
                 processing = False
                 with trace.span('op:report') if trace else nullcontext():
                     report()
                 if stop.is_set():
                     break
+            if output_worker:
+                # Every queued frame is written before the encoder flush; a write error surfaces here.
+                output_worker.close()
+                output_worker.raise_error()
             if delay:
                 if stop.is_set():
                     if trace:
@@ -686,9 +705,15 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
     except Exception as error:
         failed_frames += int(processing)
         if ending is None:
-            ending = buffer.failure if error is buffer.error else failure_details(error, phase, debug=debug)
+            if output_worker and error is output_worker.error:
+                ending = failure_details(error, output_worker.phase, debug=debug)
+            else:
+                ending = buffer.failure if error is buffer.error else failure_details(error, phase, debug=debug)
         raise
     finally:
+        if output_worker:
+            # Never leave the output thread using a container that the with-block has closed.
+            output_worker.close(abort=True)
         if ending is None:
             ending = dict(reason="stop_requested" if stop.is_set() else "source_eof", phase="source_read")
         if trace:

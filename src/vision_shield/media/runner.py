@@ -118,7 +118,8 @@ class MediaProcess:
                 return dict(cancelled=True, returncode=0)
             model_config = {key: payload['config'].get(key) for key in (
                 'debug', 'detection_backend', 'inference_device', 'face_model_path', 'plate_model_path',
-                'egoblur_face_model_path', 'egoblur_plate_model_path', 'detection_max_side', 'detection_box_padding')}
+                'egoblur_face_model_path', 'egoblur_plate_model_path', 'detection_max_side', 'detection_box_padding',
+                'inference_threads', 'opencv_threads', 'fast_face_side')}
             if self.process is not None and (self.process.returncode is not None or model_config != self.model_config):
                 await self.close()
             if self.process is None:
