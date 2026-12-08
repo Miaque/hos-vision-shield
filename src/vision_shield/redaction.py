@@ -50,13 +50,21 @@ class _Track(NamedTuple):
 class FrameRedactor:
     """Follow confirmed masks briefly; only actual detections may renew their lifetime."""
 
-    def __init__(self, detector, *, mode="solid", detection_interval=1, tracking="template", debug=False):
+    def __init__(self, detector, *, mode="solid", detection_interval=1, tracking="template", debug=False,
+                 flow_failure_recheck="full"):
         if mode not in {"solid", "mosaic"}:
             raise ValueError("Unsupported redaction mode")
         if type(detection_interval) is not int or detection_interval not in (1, 3):
             raise ValueError("Unsupported detection interval")
         if tracking not in ("template", "flow") or tracking == "flow" and detection_interval != 3:
             raise ValueError("Unsupported tracking mode")
+        if flow_failure_recheck not in ("full", "local"):
+            raise ValueError("Unsupported flow failure recheck")
+        # "full": any failed flow track turns the frame into a full detection (all models, all views).
+        # "local": a failed track is only re-checked around its last box (the existing local recheck below,
+        # held for at most 0.2 s); new targets are still found by plate proposals, face-only detection on
+        # skipped frames and the regular interval detection.
+        self.flow_failure_recheck = flow_failure_recheck
         self.mode = mode
         self.tracking = tracking
         self.detection_interval, self.frame_index = detection_interval, 0
@@ -135,7 +143,10 @@ class FrameRedactor:
                 if flow_boxes[old] is None:
                     if self.debug:
                         self.detection_stats["flow_failures"] += 1
-                    recheck = True
+                    if self.flow_failure_recheck == "full":
+                        recheck = True
+                    elif self.debug:
+                        self.detection_stats["flow_local_rechecks"] = self.detection_stats.get("flow_local_rechecks", 0) + 1
             if not recheck and getattr(self.detector, "plate_proposals", None):
                 with source_view(gray):
                     recheck = self._proposal_recheck(pixels, flow_boxes)

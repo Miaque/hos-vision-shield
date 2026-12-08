@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     cpu_output_thread: bool = False
     # GPU 实时流：NVENC 编码、输出节奏等待和封装写出放到单独线程，与下一帧的检测并行；遮挡像素和帧顺序不变。
     gpu_output_thread: bool = False
+    # 实时流光流跟踪失败时：full = 整帧重新检测（全部模型、全部视图，原行为）；local = 只在该目标原位置附近局部复核。
+    flow_failure_recheck: Literal["full", "local"] = "full"
     file_encoder_preset: Literal["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"] = "slow"
     mediamtx_control_url: str = "http://127.0.0.1:9997"
     rtsp_public_base_url: str = "rtsp://127.0.0.1:8554"

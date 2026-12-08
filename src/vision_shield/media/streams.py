@@ -236,7 +236,8 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
     interval = config.get('detection_interval', 3)
     redactor = FrameRedactor(detector, mode=config.get("redaction_mode", "solid"),
                                detection_interval=interval,
-                               tracking=config.get('tracking', 'flow' if interval == 3 else 'template'), debug=debug)
+                               tracking=config.get('tracking', 'flow' if interval == 3 else 'template'), debug=debug,
+                               flow_failure_recheck=config.get('flow_failure_recheck', 'full'))
     diagnostics = None
     if debug and config.get('stream_diagnostics', True):
         from vision_shield.media.live_diagnostics import LiveDiagnostics
