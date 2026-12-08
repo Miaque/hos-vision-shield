@@ -51,7 +51,7 @@ def masked_frame(frame: av.VideoFrame, detector: "Detector | FrameRedactor", ori
     return output
 
 
-def add_video(writer, frame, source, live=False, *, device="cpu", max_bitrate=None):
+def add_video(writer, frame, source, live=False, *, device="cpu", max_bitrate=None, preset="slow"):
     encoder = "h264_nvenc" if device == "cuda" else "libx264"
     hardware = getattr(getattr(frame, "format", None), "name", None) == "cuda"
     options = {}
@@ -79,7 +79,7 @@ def add_video(writer, frame, source, live=False, *, device="cpu", max_bitrate=No
             video.options["delay"] = "0"  # Release processed pictures even when the next live input stalls.
     else:
         video.options = ({"preset": "ultrafast", "tune": "zerolatency", "bf": "0"} if live
-                         else {"preset": "slow", "crf": "23"})
+                         else {"preset": preset, "crf": "23"})
     if live:
         if max_bitrate is not None:
             video.options.update(maxrate=str(max_bitrate), bufsize=str(max_bitrate))
@@ -126,7 +126,8 @@ def process_video(source: str | Path, target: str | Path, detector: "Detector", 
             nonlocal video, count, encode_seconds
             stage = time.monotonic() if debug else None
             if video is None:
-                video = add_video(writer, output, input_video, device=config.get("inference_device", "cpu"))
+                video = add_video(writer, output, input_video, device=config.get("inference_device", "cpu"),
+                                  preset=config.get("file_encoder_preset") or "slow")
                 for audio_packet in pending_audio:
                     writer.mux(audio_packet)
                 pending_audio.clear()

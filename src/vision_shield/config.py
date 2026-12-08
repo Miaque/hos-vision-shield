@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     debug: bool = False
     redis_url: SecretStr = SecretStr("redis://127.0.0.1:16379/0")
     media_root: Path = Path("data")
-    detection_backend: Literal["quality", "quality_yolo", "cpu", "egoblur"] = "quality"
+    detection_backend: Literal["quality", "quality_yolo", "fast", "cpu", "egoblur"] = "quality"
     inference_device: Literal["cpu", "cuda"] = "cpu"
     face_model_path: Path = Path("models/yunet_face.onnx")
     plate_model_path: Path = Path("models/hyperlpr_plate.onnx")
@@ -29,6 +29,13 @@ class Settings(BaseSettings):
     egoblur_plate_model_path: Path = Path("models/license_plate.jit")
     detection_max_side: Annotated[int, Field(ge=320, le=1920)] = 1280
     detection_box_padding: Annotated[float, Field(ge=0, le=0.5, allow_inf_nan=False)] = 0.15
+    # 每个媒体子进程的计算线程。多 worker 并发时按「worker 数 × 线程数 ≈ 物理核数」下调，避免互相抢核。
+    inference_threads: Annotated[int, Field(ge=1, le=64)] = 4
+    opencv_threads: Annotated[int, Field(ge=1, le=64)] = 2
+    # fast 后端 YOLO 人脸全图输入的最长边；越小越快，远处小脸越容易漏。
+    fast_face_side: Annotated[int, Field(ge=320, le=1920)] = 960
+    # 文件任务 CPU 编码（libx264）预设：slow 体积最小最慢；检测提速后编码可能成为瓶颈。实时流固定 ultrafast。
+    file_encoder_preset: Literal["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"] = "slow"
     mediamtx_control_url: str = "http://127.0.0.1:9997"
     rtsp_public_base_url: str = "rtsp://127.0.0.1:8554"
     rtsp_publish_base_url: str | None = None
@@ -120,6 +127,8 @@ class Settings(BaseSettings):
             raise ValueError("AMQP 通知必须配置 VISION_SHIELD_NOTIFICATION_AMQP_URL")
         if self.detection_backend == "quality_yolo" and self.inference_device != "cuda":
             raise ValueError("quality_yolo requires CUDA inference")
+        if self.detection_backend == "fast" and self.inference_device == "cuda":
+            raise ValueError("fast 检测策略仅用于 CPU；GPU 请选择 quality_yolo")
         if self.detection_backend == "cpu" and self.inference_device == "cuda":
             raise ValueError("轻量 cpu 检测策略不支持 CUDA，请选择 quality 或 egoblur")
         if self.heartbeat_seconds >= self.lease_seconds:
