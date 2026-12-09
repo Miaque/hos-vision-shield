@@ -50,6 +50,8 @@ def _fp16(model):
 class Detector:
     plate_proposals = None
     detect_faces = None
+    # GPU inference only waits on the CPU; extra torch/OpenCV workers just spin (Gen1 on: 2.6 -> 1.0 cores, same speed).
+    cpu_threads = 1
 
     def __init__(self, config: dict):
         import onnx
@@ -66,15 +68,20 @@ class Detector:
         # 0: HyperLPR sees the whole frame only; otherwise the shared global view + overlapping tiles of this side.
         self.plate_tile = int(config.get("lite_plate_tile") or 0)
         self.plate_accept = float(config.get("lite_plate_accept") or PLATE_ACCEPT)
+        self.face_accept = float(config.get("lite_face_accept") or FACE_ACCEPT)
+        self.face_propose = min(FACE_PROPOSE, self.face_accept)
         # Distant 4K plates (~30x18 px) vanish in HyperLPR's 320 input; optionally run EgoBlur on large frames only.
         self.gen1_min_side, self.gen1 = int(config.get("lite_gen1_min_side") or 0), None
         if self.gen1_min_side:
             from vision_shield.detection.egoblur import Detector as EgoBlurDetector, _HalfPlate
 
-            self.gen1 = EgoBlurDetector(None, config["egoblur_plate_model_path"], int(config.get("detection_max_side") or 1280),
+            # 1920 input keeps distant 4K plates visible (4K recall 68% at 1280 -> 86% at 1920, offline).
+            self.gen1 = EgoBlurDetector(None, config["egoblur_plate_model_path"], int(config.get("lite_gen1_side") or 1920),
                                         0.0, device="cuda")
             if torch.cuda.get_device_capability(self.device)[0] >= 8:
-                self.gen1.models[1] = _HalfPlate(self.gen1.models[1])
+                # Full frames only: no local-shape graphs; return the FP32 weight blocks left behind by .half().
+                self.gen1.models[1] = _HalfPlate(self.gen1.models[1], precapture_local=False)
+                torch.cuda.empty_cache()
         def models():
             return onnx.load(str(MODEL_PATH)), onnx.load_from_string(_batch_plate_model(onnx.load(str(config["plate_model_path"]))))
 
@@ -138,7 +145,7 @@ class Detector:
         height, width = pixels.shape[:2]
         found = []
         if kind != "plate":
-            found += [d for d in self._faces(pixels, small=local and not full_frame) if d.score >= FACE_ACCEPT]
+            found += [d for d in self._faces(pixels, small=local and not full_frame) if d.score >= self.face_accept]
         if kind != "face":
             found += [d for d in self._plates(pixels) if d.score >= self.plate_accept]
             if self.gen1 is not None and not local and max(height, width) >= self.gen1_min_side:
@@ -172,13 +179,13 @@ class Detector:
             if output.ndim != 3 or output.shape[:2] != (1, 20) or not np.isfinite(output).all():
                 raise ValueError("Invalid face detector output")
             rows = output[0, :5].T
-            rows = rows[rows[:, 4] > FACE_PROPOSE]
+            rows = rows[rows[:, 4] > self.face_propose]
             if not len(rows):
                 return []
             boxes = rows[:, :4].copy()
             boxes[:, :2] -= boxes[:, 2:] / 2
             detections = []
-            for index in np.asarray(cv2.dnn.NMSBoxes(boxes.tolist(), rows[:, 4].tolist(), FACE_PROPOSE, 0.3),
+            for index in np.asarray(cv2.dnn.NMSBoxes(boxes.tolist(), rows[:, 4].tolist(), self.face_propose, 0.3),
                                     dtype=int).reshape(-1)[:1000]:
                 x, y, w, h = boxes[index]
                 box = (max(0.0, (float(x) - left) / scale), max(0.0, (float(y) - top) / scale),

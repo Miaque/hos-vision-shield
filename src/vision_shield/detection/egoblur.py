@@ -29,7 +29,7 @@ def _async_device_moves(model, *, graph=None):
 class _HalfPlate(torch.nn.Module):
     """Keep the original graph and float normalization while using half model weights."""
 
-    def __init__(self, model):
+    def __init__(self, model, *, precapture_local=True):
         super().__init__()
         self.model = model
         core = model.model.model
@@ -42,8 +42,9 @@ class _HalfPlate(torch.nn.Module):
         self._graphed = GraphedPlate(model)
         # Capture every local-confirm shape now, before any stream starts, instead of falling back to the eager
         # backbone mid-stream. Same context as the live calls (Detector.candidates).
+        # Callers that only run full frames (lite) skip this and keep the memory.
         device = core.pixel_mean.device
-        if device.type == "cuda":
+        if device.type == "cuda" and precapture_local:
             with torch.inference_mode(), torch.jit.optimized_execution(False):
                 for _, _, height, width in sorted(LOCAL_SHAPES):
                     self(torch.zeros((3, height, width), dtype=torch.uint8, device=device))

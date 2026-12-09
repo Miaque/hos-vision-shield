@@ -19,19 +19,21 @@ class Detector(Protocol):
 
 def load_detector(config: dict) -> Detector:
     detector = _load_detector(config)
-    _apply_threads(config)
+    _apply_threads(config, getattr(detector, "cpu_threads", None))
     return detector
 
 
-def _apply_threads(config: dict) -> None:
-    """Constructors keep their calibrated defaults; explicit settings win afterwards for this process."""
+def _apply_threads(config: dict, fixed: int | None = None) -> None:
+    """Constructors keep their calibrated defaults; explicit settings win afterwards for this process.
+
+    A backend may pin its own count (lite: GPU-only inference, one thread each)."""
     import sys
 
     import cv2
 
-    cv2.setNumThreads(int(config.get("opencv_threads") or 2))
+    cv2.setNumThreads(fixed or int(config.get("opencv_threads") or 2))
     if "torch" in sys.modules:
-        sys.modules["torch"].set_num_threads(int(config.get("inference_threads") or 4))
+        sys.modules["torch"].set_num_threads(fixed or int(config.get("inference_threads") or 4))
 
 
 def _load_detector(config: dict) -> Detector:

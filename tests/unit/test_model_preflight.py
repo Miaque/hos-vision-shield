@@ -55,6 +55,7 @@ def test_lite_checks_only_packaged_face_and_hyperlpr(model_config, monkeypatch, 
     from vision_shield.detection import yolo
 
     model_config["detection_backend"] = "lite"
+    model_config["lite_gen1_min_side"] = 0  # the fastest preset: no EgoBlur at all
     path = tmp_path / "packaged" / "yolov8n_face.onnx"
     path.parent.mkdir()
     path.write_bytes(b"face")

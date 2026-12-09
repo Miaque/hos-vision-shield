@@ -34,13 +34,18 @@ class Settings(BaseSettings):
     opencv_threads: Annotated[int, Field(ge=1, le=64)] = 2
     # fast 后端 YOLO 人脸全图输入的最长边；越小越快，远处小脸越容易漏。
     fast_face_side: Annotated[int, Field(ge=320, le=1920)] = 960
-    # lite 后端（实验，只为最快最省）：YOLO 人脸全图边长；HyperLPR 分块边长（0 = 只看整帧一张 320 图）；FP16 权重。
+    # lite 后端：YOLO 人脸全图边长；HyperLPR 分块边长（0 = 只看整帧一张 320 图，4K 车牌会全漏）；FP16 权重。
     lite_face_side: Annotated[int, Field(ge=160, le=1920)] = 640
-    lite_plate_tile: Annotated[int, Field(ge=0, le=3840)] = 0
+    lite_plate_tile: Annotated[int, Field(ge=0, le=3840)] = 960
     lite_fp16: bool = True
     # lite 车牌接受阈值（HyperLPR 解码只保留 > 0.25）；画面长边 ≥ 该值时额外跑 EgoBlur 车牌（0 = 不加载 EgoBlur）。
-    lite_plate_accept: Annotated[float, Field(ge=0.25, le=1, allow_inf_nan=False)] = 0.3
-    lite_gen1_min_side: Annotated[int, Field(ge=0, le=7680)] = 0
+    lite_plate_accept: Annotated[float, Field(ge=0.25, le=1, allow_inf_nan=False)] = 0.25
+    # 默认 1：所有画面都加跑 EgoBlur 车牌（均衡版）；0 = 极速版，只用 YOLO + HyperLPR。
+    lite_gen1_min_side: Annotated[int, Field(ge=0, le=7680)] = 1
+    # EgoBlur 车牌输入最长边（lite 专用）；1920 让 4K 远处小车牌仍可见。
+    lite_gen1_side: Annotated[int, Field(ge=320, le=1920)] = 1920
+    # lite 人脸接受阈值（YOLO 候选同时放宽到不高于此值）。
+    lite_face_accept: Annotated[float, Field(ge=0.1, le=1, allow_inf_nan=False)] = 0.2
     # 文件任务 CPU 编码（libx264）预设：slow 体积最小最慢；检测提速后编码可能成为瓶颈。实时流固定 ultrafast。
     # CPU 路径把编码和写出放到单独线程，与下一帧的检测并行；遮挡结果和帧顺序不变。GPU 路径不受影响。
     cpu_output_thread: bool = False

@@ -36,8 +36,10 @@ def test_invalid_settings_fail_at_startup(values):
 
 def test_lite_backend_defaults():
     settings = Settings(_env_file=None, detection_backend="lite", inference_device="cuda")
-    assert (settings.lite_face_side, settings.lite_plate_tile, settings.lite_fp16) == (640, 0, True)
-    assert (settings.lite_plate_accept, settings.lite_gen1_min_side) == (0.3, 0)
+    # Balanced preset: EgoBlur plates on every frame size at 1920, HyperLPR tiles, lowered thresholds.
+    assert (settings.lite_face_side, settings.lite_plate_tile, settings.lite_fp16) == (640, 960, True)
+    assert (settings.lite_plate_accept, settings.lite_gen1_min_side, settings.lite_gen1_side) == (0.25, 1, 1920)
+    assert settings.lite_face_accept == 0.2
     with pytest.raises(ValidationError):
         Settings(_env_file=None, detection_backend="lite", inference_device="cuda", lite_plate_accept=0.2)
 
