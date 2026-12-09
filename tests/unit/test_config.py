@@ -37,6 +37,9 @@ def test_invalid_settings_fail_at_startup(values):
 def test_lite_backend_defaults():
     settings = Settings(_env_file=None, detection_backend="lite", inference_device="cuda")
     assert (settings.lite_face_side, settings.lite_plate_tile, settings.lite_fp16) == (640, 0, True)
+    assert (settings.lite_plate_accept, settings.lite_gen1_min_side) == (0.3, 0)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, detection_backend="lite", inference_device="cuda", lite_plate_accept=0.2)
 
 
 def test_defaults_are_bounded_and_sources_are_denied():

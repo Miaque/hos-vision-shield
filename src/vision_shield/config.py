@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     lite_face_side: Annotated[int, Field(ge=160, le=1920)] = 640
     lite_plate_tile: Annotated[int, Field(ge=0, le=3840)] = 0
     lite_fp16: bool = True
+    # lite 车牌接受阈值（HyperLPR 解码只保留 > 0.25）；画面长边 ≥ 该值时额外跑 EgoBlur 车牌（0 = 不加载 EgoBlur）。
+    lite_plate_accept: Annotated[float, Field(ge=0.25, le=1, allow_inf_nan=False)] = 0.3
+    lite_gen1_min_side: Annotated[int, Field(ge=0, le=7680)] = 0
     # 文件任务 CPU 编码（libx264）预设：slow 体积最小最慢；检测提速后编码可能成为瓶颈。实时流固定 ultrafast。
     # CPU 路径把编码和写出放到单独线程，与下一帧的检测并行；遮挡结果和帧顺序不变。GPU 路径不受影响。
     cpu_output_thread: bool = False

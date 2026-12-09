@@ -25,7 +25,8 @@ from vision_shield.detection.yolo import MODEL_PATH
 
 FACE_PROPOSE = 0.25   # YOLO rows below this never reach NMS
 FACE_ACCEPT = 0.3     # no confirmation model: one threshold decides
-PLATE_ACCEPT = 0.3    # HyperLPR decode keeps > 0.25; accept from here
+PLATE_ACCEPT = 0.3    # HyperLPR decode keeps > 0.25; default acceptance (LITE_PLATE_ACCEPT overrides)
+GEN1_ACCEPT = 0.3     # optional EgoBlur plates on large frames, accepted without confirmation
 LOCAL_FACE_SIDE = 160  # same local recheck size as the yolo backend (larger views missed side profiles)
 
 
@@ -64,6 +65,16 @@ class Detector:
         self.face_side = int(config.get("lite_face_side") or 640)
         # 0: HyperLPR sees the whole frame only; otherwise the shared global view + overlapping tiles of this side.
         self.plate_tile = int(config.get("lite_plate_tile") or 0)
+        self.plate_accept = float(config.get("lite_plate_accept") or PLATE_ACCEPT)
+        # Distant 4K plates (~30x18 px) vanish in HyperLPR's 320 input; optionally run EgoBlur on large frames only.
+        self.gen1_min_side, self.gen1 = int(config.get("lite_gen1_min_side") or 0), None
+        if self.gen1_min_side:
+            from vision_shield.detection.egoblur import Detector as EgoBlurDetector, _HalfPlate
+
+            self.gen1 = EgoBlurDetector(None, config["egoblur_plate_model_path"], int(config.get("detection_max_side") or 1280),
+                                        0.0, device="cuda")
+            if torch.cuda.get_device_capability(self.device)[0] >= 8:
+                self.gen1.models[1] = _HalfPlate(self.gen1.models[1])
         def models():
             return onnx.load(str(MODEL_PATH)), onnx.load_from_string(_batch_plate_model(onnx.load(str(config["plate_model_path"]))))
 
@@ -129,7 +140,10 @@ class Detector:
         if kind != "plate":
             found += [d for d in self._faces(pixels, small=local and not full_frame) if d.score >= FACE_ACCEPT]
         if kind != "face":
-            found += [d for d in self._plates(pixels) if d.score >= PLATE_ACCEPT]
+            found += [d for d in self._plates(pixels) if d.score >= self.plate_accept]
+            if self.gen1 is not None and not local and max(height, width) >= self.gen1_min_side:
+                with measure(self, "forward-primary-plate"):
+                    found += [d for d in self.gen1.candidates(pixels, kind="plate") if d.score >= GEN1_ACCEPT]
         boxes = []
         for detection in found:
             x1, y1, x2, y2 = detection.box

@@ -26,6 +26,8 @@ def verify_models(config: dict) -> list[dict]:
         from vision_shield.detection.yolo import MODEL_PATH
         selected += [("HyperLPR车牌", Path(config["plate_model_path"]), "cpu-manifest.json", "hyperlpr_plate.onnx"),
                      ("YOLO人脸", MODEL_PATH, "manifest.json", MODEL_PATH.name)]
+        if config.get("lite_gen1_min_side"):
+            selected += [("EgoBlur车牌", Path(config["egoblur_plate_model_path"]), "manifest.json", "license_plate.jit")]
     if backend == "fast":
         from vision_shield.detection.yolo import MODEL_PATH
         selected += [("YOLO人脸", MODEL_PATH, "manifest.json", MODEL_PATH.name)]
