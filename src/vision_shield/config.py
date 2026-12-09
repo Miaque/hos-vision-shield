@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     debug: bool = False
     redis_url: SecretStr = SecretStr("redis://127.0.0.1:16379/0")
     media_root: Path = Path("data")
-    detection_backend: Literal["quality", "quality_yolo", "fast", "cpu", "egoblur"] = "quality"
+    detection_backend: Literal["quality", "quality_yolo", "fast", "cpu", "egoblur", "lite"] = "quality"
     inference_device: Literal["cpu", "cuda"] = "cpu"
     face_model_path: Path = Path("models/yunet_face.onnx")
     plate_model_path: Path = Path("models/hyperlpr_plate.onnx")
@@ -34,6 +34,10 @@ class Settings(BaseSettings):
     opencv_threads: Annotated[int, Field(ge=1, le=64)] = 2
     # fast 后端 YOLO 人脸全图输入的最长边；越小越快，远处小脸越容易漏。
     fast_face_side: Annotated[int, Field(ge=320, le=1920)] = 960
+    # lite 后端（实验，只为最快最省）：YOLO 人脸全图边长；HyperLPR 分块边长（0 = 只看整帧一张 320 图）；FP16 权重。
+    lite_face_side: Annotated[int, Field(ge=160, le=1920)] = 640
+    lite_plate_tile: Annotated[int, Field(ge=0, le=3840)] = 0
+    lite_fp16: bool = True
     # 文件任务 CPU 编码（libx264）预设：slow 体积最小最慢；检测提速后编码可能成为瓶颈。实时流固定 ultrafast。
     # CPU 路径把编码和写出放到单独线程，与下一帧的检测并行；遮挡结果和帧顺序不变。GPU 路径不受影响。
     cpu_output_thread: bool = False
@@ -133,6 +137,8 @@ class Settings(BaseSettings):
             raise ValueError("quality_yolo requires CUDA inference")
         if self.detection_backend == "fast" and self.inference_device == "cuda":
             raise ValueError("fast 检测策略仅用于 CPU；GPU 请选择 quality_yolo")
+        if self.detection_backend == "lite" and self.inference_device != "cuda":
+            raise ValueError("lite 检测策略需要 CUDA")
         if self.detection_backend == "cpu" and self.inference_device == "cuda":
             raise ValueError("轻量 cpu 检测策略不支持 CUDA，请选择 quality 或 egoblur")
         if self.heartbeat_seconds >= self.lease_seconds:

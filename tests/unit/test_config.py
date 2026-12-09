@@ -24,11 +24,19 @@ from vision_shield.config import Settings
         {"source_allowlist": ["0.0.0.0/0"]},
         {"source_allowlist": ["*.example.com"]},
         {"source_allowlist": ["http://camera.local"]},
+        {"detection_backend": "lite", "inference_device": "cpu"},
+        {"detection_backend": "lite", "inference_device": "cuda", "lite_plate_tile": 4000},
+        {"detection_backend": "lite", "inference_device": "cuda", "lite_face_side": 100},
     ],
 )
 def test_invalid_settings_fail_at_startup(values):
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **values)
+
+
+def test_lite_backend_defaults():
+    settings = Settings(_env_file=None, detection_backend="lite", inference_device="cuda")
+    assert (settings.lite_face_side, settings.lite_plate_tile, settings.lite_fp16) == (640, 0, True)
 
 
 def test_defaults_are_bounded_and_sources_are_denied():

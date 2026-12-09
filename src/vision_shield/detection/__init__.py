@@ -38,6 +38,9 @@ def _load_detector(config: dict) -> Detector:
     if config["detection_backend"] in {"quality", "quality_yolo"}:
         from vision_shield.detection.quality import Detector as QualityDetector
         return QualityDetector(config)
+    if config["detection_backend"] == "lite":
+        from vision_shield.detection.lite import Detector as LiteDetector
+        return LiteDetector(config)
     if config["detection_backend"] == "fast":
         from vision_shield.detection.fast import Detector as FastDetector
         return FastDetector(config)
