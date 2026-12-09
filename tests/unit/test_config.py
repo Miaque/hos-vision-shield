@@ -27,6 +27,9 @@ from vision_shield.config import Settings
         {"detection_backend": "lite", "inference_device": "cpu"},
         {"detection_backend": "lite", "inference_device": "cuda", "lite_plate_tile": 4000},
         {"detection_backend": "lite", "inference_device": "cuda", "lite_face_side": 100},
+        {"detection_backend": "lite", "inference_device": "cuda", "lite_gen1_confirm": 0.5},
+        {"detection_backend": "lite", "inference_device": "cuda", "lite_plate_pad_y": -0.1},
+        {"detection_backend": "lite", "inference_device": "cuda", "lite_plate_native_side": 1920},
     ],
 )
 def test_invalid_settings_fail_at_startup(values):
@@ -37,9 +40,13 @@ def test_invalid_settings_fail_at_startup(values):
 def test_lite_backend_defaults():
     settings = Settings(_env_file=None, detection_backend="lite", inference_device="cuda")
     # Balanced preset: EgoBlur plates on every frame size at 1920, HyperLPR tiles, lowered thresholds.
-    assert (settings.lite_face_side, settings.lite_plate_tile, settings.lite_fp16) == (640, 960, True)
+    assert (settings.lite_plate_tile, settings.lite_fp16) == (960, True)
     assert (settings.lite_plate_accept, settings.lite_gen1_min_side, settings.lite_gen1_side) == (0.25, 1, 1920)
     assert settings.lite_face_accept == 0.2
+    # Masking fixes (notes 12.31): native-resolution HyperLPR tiles on small frames, wider margins, weak-EgoBlur confirmation.
+    assert (settings.lite_plate_native_side, settings.lite_plate_pad_y, settings.lite_plate_pad_min_px) == (1280, 0.15, 3)
+    assert (settings.lite_face_pad, settings.lite_face_side) == (0.25, 960)
+    assert (settings.lite_gen1_confirm, settings.lite_gen1_zoom) == (0.1, True)
     with pytest.raises(ValidationError):
         Settings(_env_file=None, detection_backend="lite", inference_device="cuda", lite_plate_accept=0.2)
 

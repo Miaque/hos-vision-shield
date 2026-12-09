@@ -34,8 +34,9 @@ class Settings(BaseSettings):
     opencv_threads: Annotated[int, Field(ge=1, le=64)] = 2
     # fast 后端 YOLO 人脸全图输入的最长边；越小越快，远处小脸越容易漏。
     fast_face_side: Annotated[int, Field(ge=320, le=1920)] = 960
-    # lite 后端：YOLO 人脸全图边长；HyperLPR 分块边长（0 = 只看整帧一张 320 图，4K 车牌会全漏）；FP16 权重。
-    lite_face_side: Annotated[int, Field(ge=160, le=1920)] = 640
+    # lite 后端：YOLO 人脸全图边长（不超过画面长边；960 让 960 宽画面里的小脸按原尺寸看）；
+    # HyperLPR 分块边长（0 = 只看整帧一张 320 图，4K 车牌会全漏）；FP16 权重。
+    lite_face_side: Annotated[int, Field(ge=160, le=1920)] = 960
     lite_plate_tile: Annotated[int, Field(ge=0, le=3840)] = 960
     lite_fp16: bool = True
     # lite 车牌接受阈值（HyperLPR 解码只保留 > 0.25）；画面长边 ≥ 该值时额外跑 EgoBlur 车牌（0 = 不加载 EgoBlur）。
@@ -46,6 +47,16 @@ class Settings(BaseSettings):
     lite_gen1_side: Annotated[int, Field(ge=320, le=1920)] = 1920
     # lite 人脸接受阈值（YOLO 候选同时放宽到不高于此值）。
     lite_face_accept: Annotated[float, Field(ge=0.1, le=1, allow_inf_nan=False)] = 0.2
+    # lite：长边 ≤ 该值的画面，HyperLPR 按 320 原分辨率分块看（整帧缩到 320 时 640x480 车牌只剩约 10x5 像素；1280x720 = 16 块）；0 = 关闭。
+    lite_plate_native_side: Annotated[int, Field(ge=0, le=1280)] = 1280
+    # lite 遮挡框外扩（每边）：车牌上下 = max(框高 × 比例, 像素下限)，人脸四周 = 框宽/框高 × 比例。
+    # 车牌只有约 10 像素高，跟踪差 1～2 像素就会露边，所以给像素下限；大框不跟着多扩。
+    lite_plate_pad_y: Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)] = 0.15
+    lite_plate_pad_min_px: Annotated[float, Field(ge=0, le=20, allow_inf_nan=False)] = 3
+    lite_face_pad: Annotated[float, Field(ge=0, le=0.5, allow_inf_nan=False)] = 0.25
+    # lite：EgoBlur 车牌分数在该值到 0.3 之间时，要 HyperLPR 同框（或放大复查）确认才遮；0 = 不收弱框。
+    lite_gen1_confirm: Annotated[float, Field(ge=0, le=0.3, allow_inf_nan=False)] = 0.1
+    lite_gen1_zoom: bool = True
     # 文件任务 CPU 编码（libx264）预设：slow 体积最小最慢；检测提速后编码可能成为瓶颈。实时流固定 ultrafast。
     # CPU 路径把编码和写出放到单独线程，与下一帧的检测并行；遮挡结果和帧顺序不变。GPU 路径不受影响。
     cpu_output_thread: bool = False
