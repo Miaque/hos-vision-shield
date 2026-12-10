@@ -93,6 +93,9 @@ class FrameRedactor:
         if reset:
             self.history.clear()
             self.gray = None
+            forget = getattr(self.detector, "forget_scene", None)
+            if forget is not None:
+                forget()  # lite: plates remembered from the previous scene or job are no evidence here
         elapsed = moment - self.moment if not reset else 0
         self.previous, self.shape, self.moment = thumbnail, pixels.shape, moment
         # shortcut: new entries can wait two frames; keep interval 1 unless offline quality review passes.
@@ -163,6 +166,7 @@ class FrameRedactor:
             self.detection_stats["full_frames" if detect and not face_only else "skipped_frames"] += 1
         boxes = [detection.box for detection in detections]
         retained, history = [], []
+        face_hold = getattr(self.detector, "face_hold_seconds", 0.2)
         pairs = sorted(((self._overlap(track.box, detection.box), old, new)
                         for old, track in enumerate(self.history) for new, detection in enumerate(detections)
                         if track.kind == detection.kind and moment - track.seen <= 0.5), reverse=True)
@@ -188,7 +192,7 @@ class FrameRedactor:
                     retained.append(confirmed)
                     history.append(_Track(moment, moment, confirmed, kind))
                     continue
-                if moment - seen <= 0.2:
+                if moment - seen <= (face_hold if kind == "face" else 0.2):
                     retained.append(box)
                     # A failed match must keep the last target template, not learn the background.
                     history.append(_Track(seen, checked, box, kind, self.gray if reference is None else reference))

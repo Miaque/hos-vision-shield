@@ -141,3 +141,262 @@ def test_iou():
     assert lite._iou((0, 0, 10, 10), (0, 0, 10, 10)) == 1
     assert lite._iou((0, 0, 10, 10), (20, 20, 30, 30)) == 0
     assert lite._iou((0, 0, 10, 10), (5, 0, 15, 10)) == pytest.approx(1 / 3)
+
+
+def test_zoomed_check_runs_every_crop_in_one_fixed_batch(fake_hyperlpr):
+    d, calls, min_width = fake_hyperlpr
+    d.plate_accept = lite.PLATE_ACCEPT
+    pixels = frame(640, 480, [(300, 300, 340, 312)])
+    # A plate is found again in its ~3x crop; the box on plain wall finds nothing there.
+    assert d._zoom_confirmed(pixels, [(300, 300, 340, 312), (100, 100, 140, 112)], FRAME) == [True, False]
+    assert calls == [("batch8", 8)]
+    assert d._zoom_confirmed(pixels, [(300, 300, 340, 312)], FRAME) == [True]
+    assert calls[-1] == ("batch1", 1)
+
+
+def _joint_detector(d, monkeypatch, memory=()):
+    """fake_hyperlpr detector made ready for joint detections (kind=None): no faces, no EgoBlur."""
+    from collections import deque
+
+    monkeypatch.setattr(lite, "upload", lambda rgb, device, timing=None: rgb)
+    vars(d).update(gen1=None, device=None, plate_accept=lite.PLATE_ACCEPT, plate_confirm=True, gen1_confirm=0.1,
+                   gen1_zoom=True, box_padding=0.15, plate_pad_y=0.15, plate_pad_min_px=3, face_accept=0.3,
+                   face_side=960, face_pad=0.25, face_recheck=0, face_retry_side=0,
+                   _recent_plates=deque(memory, maxlen=lite.MEMORY_CALLS))
+    d._faces = lambda pixels, *, small, side=None: []
+    return d
+
+
+def _centres(found):
+    return sorted(round((f.box[0] + f.box[2]) / 2) for f in found)
+
+
+def test_full_frame_hyperlpr_boxes_need_a_second_opinion(fake_hyperlpr, monkeypatch):
+    from vision_shield.detection import Detection
+
+    d, calls, min_width = fake_hyperlpr
+    wall = Detection("plate", (100, 100, 140, 112), 0.7)   # e.g. a ribbed wall panel: nothing there when zoomed
+    plate = Detection("plate", (300, 300, 340, 312), 0.4)  # a real plate (white blob) without an EgoBlur candidate
+    known = Detection("plate", (500, 300, 540, 312), 0.4)  # nothing visible (a plate leaving the frame, say), but
+    # accepted two full-frame calls ago
+    _joint_detector(d, monkeypatch, memory=[[(502, 301, 541, 312)], []])
+    d._plates = lambda pixels, local=False, gen1=False: [wall, plate, known]
+    pixels = frame(640, 480, [(300, 300, 340, 312)])
+    assert _centres(d.detect_regions(pixels)) == [320, 520]
+    assert calls == [("batch8", 8)]  # the wall and the new plate, zoomed together
+    assert sorted(d._recent_plates[-1]) == sorted([plate.box, known.box])  # what the next calls will remember
+    remembered = [list(call) for call in d._recent_plates]
+    # Local rechecks only extend existing tracks (and are zoomed views already): no second opinion, no memory update.
+    assert _centres(d.detect_regions(pixels.numpy(), kind="plate")) == [120, 320, 520]
+    assert len(calls) == 1
+    # Lookahead discovery on an older full frame (kind="plate"): the rule applies, the memory is read but not written.
+    assert _centres(d.detect_regions(pixels, kind="plate")) == [320, 520]
+    assert [list(call) for call in d._recent_plates] == remembered
+    # Off switch: every plate-shaped box is kept as before.
+    d.plate_confirm = False
+    assert _centres(d.detect_regions(pixels)) == [120, 320, 520]
+
+
+def test_an_egoblur_candidate_on_the_same_box_is_a_second_opinion(fake_hyperlpr, monkeypatch):
+    from vision_shield.detection import Detection
+
+    d, calls, min_width = fake_hyperlpr
+    _joint_detector(d, monkeypatch)
+    green = Detection("plate", (100, 100, 140, 112), 0.4)  # nothing white there: the zoom alone would drop it
+
+    class Gen1:
+        max_side = 1920
+
+        def candidates(self, pixels, kind=None):
+            return [Detection("plate", (101, 101, 141, 112), 0.12)]  # weak, but on the same box
+
+    vars(d).update(gen1=Gen1(), gen1_min_side=1, gen1_weak_max_px=lite.GEN1_WEAK_MAX_PX)
+    d._plates = lambda pixels, local=False, gen1=False: [green]
+    found = d.detect_regions(frame(640, 480, []))
+    assert _centres(found) == [120, 121]  # the HyperLPR box, and the weak EgoBlur box HyperLPR agrees with
+    assert calls == []  # no zoom needed
+
+
+def test_plates_over_the_zoom_cap_are_kept_but_not_remembered(fake_hyperlpr, monkeypatch):
+    from vision_shield.detection import Detection
+
+    d, calls, min_width = fake_hyperlpr
+    _joint_detector(d, monkeypatch)
+    vents = [Detection("plate", (10 + 30 * i, 100, 35 + 30 * i, 110), 0.5) for i in range(lite.ZOOM_CAP + 2)]
+    d._plates = lambda pixels, local=False, gen1=False: vents
+    found = d.detect_regions(frame(640, 480, []))  # the zoom finds nothing on any of them
+    assert len(found) == 2 and [f.box[0] for f in found] == [pytest.approx(v.box[0] - 25 * 0.3) for v in vents[-2:]]
+    assert d._recent_plates[-1] == []  # so the next call zooms them instead of trusting them
+    d._plates = lambda pixels, local=False, gen1=False: vents[-2:]
+    assert d.detect_regions(frame(640, 480, [])) == []
+
+
+def test_plate_memory_forgets_after_a_few_calls_and_on_a_scene_reset(fake_hyperlpr, monkeypatch):
+    from vision_shield.detection import Detection
+
+    d, calls, min_width = fake_hyperlpr
+    known = Detection("plate", (500, 300, 540, 312), 0.4)
+    _joint_detector(d, monkeypatch, memory=[[(502, 301, 541, 312)]])
+    pixels = frame(640, 480, [])
+    d._plates = lambda pixels, local=False, gen1=False: []
+    for _ in range(lite.MEMORY_CALLS):  # calls that see nothing push the old plate out
+        d.detect_regions(pixels)
+    d._plates = lambda pixels, local=False, gen1=False: [known]
+    assert len(d.detect_regions(pixels)) == 0  # remembered no longer: zoomed, nothing there
+    assert calls == [("batch1", 1)]
+    d._recent_plates.append([known.box])
+    d.forget_scene()  # FrameRedactor: cut, gap, size change or a new job
+    assert len(d.detect_regions(pixels)) == 0
+
+
+def test_frame_redactor_tells_the_detector_about_scene_resets():
+    from vision_shield.redaction import FrameRedactor
+
+    class Remembering:
+        resets = 0
+
+        def detect_regions(self, pixels, kind=None):
+            return []
+
+        def forget_scene(self):
+            self.resets += 1
+
+    detector = Remembering()
+    redactor = FrameRedactor(detector, detection_interval=3, tracking="flow")
+    still = np.zeros((120, 160, 3), np.uint8)
+    for i in range(3):
+        redactor.regions(still, i * 0.04)
+    assert detector.resets == 1  # the first frame of a job
+    redactor.regions(still, 1.0)  # a gap
+    assert detector.resets == 2
+
+
+def _regions_detector(monkeypatch, faces=(), gen1=(), face_side=960):
+    """detect_regions with stand-ins for upload, YOLO, HyperLPR and EgoBlur (CPU tensors, no models)."""
+    from collections import deque
+
+    import torch
+
+    from vision_shield.detection import Detection
+
+    monkeypatch.setattr(lite, "upload", lambda rgb, device, timing=None: rgb)
+    d = detector(device=None, face_side=face_side, face_accept=0.2, plate_accept=0.25, box_padding=0.15,
+                 plate_pad_y=0.15, plate_pad_min_px=3, face_pad=0.25, gen1_min_side=1, gen1_confirm=0.1,
+                 gen1_zoom=True, gen1_weak_max_px=lite.GEN1_WEAK_MAX_PX, face_recheck=lite.FACE_RECHECK,
+                 face_retry_side=lite.LOCAL_FACE_RETRY_SIDE, plate_confirm=True,
+                 _recent_plates=deque(maxlen=lite.MEMORY_CALLS))
+    full_faces, d.face_calls = list(faces), []
+
+    def fake_faces(pixels, *, small, side=None):
+        d.face_calls.append(side or (lite.LOCAL_FACE_SIDE if small else face_side))
+        if not small:
+            return full_faces
+        # Local crops: every white blob is a face scoring 0.9 (crop coordinates).
+        import cv2
+
+        white = (np.asarray(pixels).min(axis=2) > 250).astype(np.uint8)
+        count, _, stats, _ = cv2.connectedComponentsWithStats(white)
+        return [Detection("face", (float(x), float(y), float(x + w), float(y + h)), 0.9)
+                for x, y, w, h, _ in stats[1:count]]
+
+    class Gen1:
+        max_side = 1920
+
+        def candidates(self, pixels, kind=None):
+            return list(gen1)
+
+    d._faces = fake_faces
+    d._plates = lambda pixels, local=False, gen1=False: []
+    d._zoom_confirmed = lambda pixels, boxes, place: [True] * len(boxes)  # zoom agrees with everything
+    d.gen1 = Gen1()
+    return d, torch
+
+
+def test_weak_egoblur_plates_must_be_small_in_egoblur_input(monkeypatch):
+    from vision_shield.detection import Detection
+
+    sign = Detection("plate", (1464, 409, 1555, 448), 0.15)    # 4K shop sign: 39 px = 19.5 px in the 1920 input
+    plate = Detection("plate", (922, 578, 936, 587), 0.15)     # distant 4K plate: 9 px = 4.5 px
+    near = Detection("plate", (2000, 700, 2050, 724), 0.16)    # 24 source px = 12 px in the 1920 input: kept
+    strong = Detection("plate", (1464, 409, 1555, 448), 0.6)   # the cap is for weak boxes only
+    d, torch = _regions_detector(monkeypatch, gen1=[sign, plate, near, strong])
+    boxes = d.detect_regions(torch.zeros((1080, 3840, 3), dtype=torch.uint8))
+    assert sorted(b.score for b in boxes) == [0.15, 0.16, 0.6]
+    assert all(b.box[1] > 500 for b in boxes if b.score < 0.3)
+    # 640x480: EgoBlur sees the frame 1:1, so the same cap is 16 source px (weak real plates there were <= 13.6 px).
+    tall, small = Detection("plate", (100, 100, 140, 120), 0.2), Detection("plate", (300, 300, 340, 313), 0.2)
+    d, torch = _regions_detector(monkeypatch, gen1=[tall, small])
+    assert [b.score for b in d.detect_regions(torch.zeros((480, 640, 3), dtype=torch.uint8))] == [0.2]
+    d.gen1_weak_max_px = 0
+    assert len(d.detect_regions(torch.zeros((480, 640, 3), dtype=torch.uint8))) == 2
+
+
+def test_doubtful_faces_on_shrunk_frames_need_a_native_recheck(monkeypatch):
+    from vision_shield.detection import Detection
+
+    wheel = Detection("face", (1844, 566, 1882, 612), 0.21)    # 4K bus wheel: nothing face-like at native size
+    person = Detection("face", (500, 500, 540, 545), 0.25)     # weak but real: white blob = the crop finds a face
+    sure = Detection("face", (2000, 500, 2040, 545), 0.8)      # strong faces are not rechecked
+    d, torch = _regions_detector(monkeypatch, faces=[wheel, person, sure])
+    pixels = torch.zeros((1080, 3840, 3), dtype=torch.uint8)
+    pixels[505:540, 505:535] = 255
+    kept = sorted(b.score for b in d.detect_regions(pixels, kind="face"))
+    assert kept == [0.25, 0.8]
+    # Frames the face model sees at full size (long side <= lite_face_side) keep the old behaviour.
+    d, torch = _regions_detector(monkeypatch, faces=[Detection("face", (100, 100, 120, 124), 0.21)])
+    assert len(d.detect_regions(torch.zeros((268, 960, 3), dtype=torch.uint8), kind="face")) == 1
+
+
+def test_face_recheck_retries_at_320_when_160_misses_the_tracked_face(monkeypatch):
+    from vision_shield.detection import Detection
+
+    d, torch = _regions_detector(monkeypatch)
+    front = Detection("face", (10, 10, 40, 40), 0.9)           # the face in front, off the crop centre
+    hidden = Detection("face", (45, 40, 75, 75), 0.3)          # the tracked, half-hidden face at the centre (60, 60)
+
+    def faces(pixels, *, small, side=None):
+        d.face_calls.append(side)
+        return [front] if side is None else [front, hidden]   # only the 320 view sees the hidden face
+
+    d._faces = faces
+    crop = np.zeros((120, 120, 3), np.uint8)                   # rechecks pass CPU crops
+    found = d.detect_regions(crop, kind="face")
+    assert d.face_calls == [None, lite.LOCAL_FACE_RETRY_SIDE]
+    assert len(found) == 2                                     # the front face is not added twice
+    # A 160 view that already covers the centre needs no retry; neither do full frames or the off switch.
+    d.face_calls.clear()
+    d._faces = lambda pixels, *, small, side=None: d.face_calls.append(side) or [hidden]
+    d.detect_regions(crop, kind="face")
+    assert d.face_calls == [None]
+    d.face_calls.clear()
+    d._faces = faces
+    d.detect_regions(torch.zeros((120, 120, 3), dtype=torch.uint8), kind="face")  # a full frame (GPU tensor)
+    assert d.face_calls == [None]
+    d.face_calls.clear()
+    d.face_retry_side = 0
+    assert len(d.detect_regions(crop, kind="face")) == 1
+    assert d.face_calls == [None]
+
+
+def test_face_hold_keeps_an_unconfirmed_face_longer_and_plates_unchanged(monkeypatch):
+    from vision_shield.detection import Detection
+    from vision_shield.redaction import FrameRedactor
+
+    class Scripted:
+        def __init__(self, script, **attrs):
+            self.script = list(script)
+            vars(self).update(attrs)
+
+        def detect_regions(self, pixels, kind=None):
+            return (self.script.pop(0) if self.script else []) if kind is None else []
+
+    frames = [np.random.default_rng(0).integers(0, 255, (120, 160, 3), np.uint8)] * 6
+    # Tracking and rechecks fail, so only the hold keeps a track alive.
+    monkeypatch.setattr(FrameRedactor, "_flow", lambda self, gray, box, reference=None: None)
+    monkeypatch.setattr(FrameRedactor, "_follow", lambda self, gray, box, reference=None: None)
+    monkeypatch.setattr(FrameRedactor, "_recheck", lambda self, pixels, box, kind="", gray=None: None)
+    for kind, hold, expect in (("face", 0.2, False), ("face", 0.5, True), ("plate", 0.5, False)):
+        scripted = Scripted([[Detection(kind, (60, 30, 80, 55), 0.5)]], face_hold_seconds=hold)
+        redactor = FrameRedactor(scripted, detection_interval=3, tracking="flow")
+        out = [redactor.regions(p, i * 0.067) for i, p in enumerate(frames)]
+        assert bool(out[4]) is expect, (kind, hold)

@@ -1,19 +1,25 @@
 """Light CUDA backend: YOLOv8n face + HyperLPR plates on ONNX Runtime CUDA, optional EgoBlur Gen1 plates; no YuNet.
 
-Trades some recall for speed and memory on purpose (see the study notes 12.26-12.31):
+Trades some recall for speed and memory on purpose (see the study notes 12.26-12.33):
 - no EgoBlur face model and no YuNet; EgoBlur Gen1 plates (optional, `lite_gen1_min_side`) run on full frames only;
 - no per-frame probes or face-only detections between detection frames (`plate_proposals`/`detect_faces`
   are None), so flow frames only run CPU tracking unless a track fails;
 - HyperLPR sees small frames (long side <= `lite_plate_native_side`) as 320 tiles at native resolution; large
   frames as `lite_plate_tile` tiles, or only whole when EgoBlur covers them; every view of a frame in one batch;
-- cheap confirmation instead of a second detector: HyperLPR boxes must be plate-shaped, weak EgoBlur plates count
-  when HyperLPR agrees (same box, or a zoomed HyperLPR check of the crop), weak faces must be small;
+- cheap confirmation instead of a second detector: HyperLPR boxes must be plate-shaped, and on full frames each one
+  needs a second opinion (an EgoBlur candidate on the same box, the same plate in one of the last full-frame calls,
+  or a zoomed HyperLPR check of the crop); weak EgoBlur plates count when they are small in EgoBlur's input and
+  HyperLPR agrees (same box or zoomed check); weak faces must be small, and on frames the face model sees shrunk,
+  faces below 0.5 must be found again at native size;
+- face tracks: a recheck that finds nothing at the tracked face at 160 retries at 320, and FrameRedactor holds an
+  unconfirmed face 0.5 s (plates 0.2 s);
 - FP16 weights with FP32 inputs/outputs (falls back to FP32 if conversion fails), TF32 allowed,
   ORT arenas grow only by what is requested.
 Measure recall against the every-frame reference before using it for anything but experiments.
 """
 
 import math
+from collections import deque
 
 import cv2
 import numpy as np
@@ -33,6 +39,12 @@ FACE_ACCEPT = 0.3     # no confirmation model: one threshold decides
 PLATE_ACCEPT = 0.3    # HyperLPR decode keeps > 0.25; default acceptance (LITE_PLATE_ACCEPT overrides)
 GEN1_ACCEPT = 0.3     # EgoBlur plates accepted on their own; weaker ones need HyperLPR (lite_gen1_confirm)
 LOCAL_FACE_SIDE = 160  # same local recheck size as the yolo backend (larger views missed side profiles)
+# A face recheck whose 160 view finds nothing at the tracked face (the view centre) retries the 320 recheck view at
+# native size: half-occluded faces next to the face in front score 0.0-0.12 at 160 but 0.25-0.51 at 320 (rfm-03).
+LOCAL_FACE_RETRY_SIDE = 320
+# FrameRedactor holds an unconfirmed face track this long (plates keep 0.2 s): a face hidden behind another
+# person for a few frames scores 0.00 at every scale (rfm-03 f397-401) and would otherwise be dropped after 0.2 s.
+FACE_HOLD_SECONDS = 0.5
 # HyperLPR also fires on chevron bollards, dock bumpers, facades and hedges at 0.25-0.5 (offline: ~90% of lite's extra
 # mask area, then held ~5x longer by tracking and lookahead). A plate is wide: width >= 1.5 x height unless cut by the
 # left/right frame side, and at most 6% of the frame height. Boxes scoring >= STRONG_PLATE get 1.2 and 10% (two-row
@@ -47,7 +59,27 @@ STRONG_PLATE, STRONG_PLATE_MAX_HEIGHT, STRONG_PLATE_MIN_ASPECT = 0.5, 0.10, 1.2
 # true weak faces in the test videos are 7-18 px there).
 WEAK_FACE, WEAK_FACE_MAX_PX = 0.3, 24
 ZOOM_LIMIT = 6        # weak EgoBlur plates per frame checked by a zoomed HyperLPR pass (average 0.3-1.3 per frame)
-PLATE_BATCH = 8       # HyperLPR views run in chunks of this size, so only batch 1 and 8 sessions ever exist
+# HyperLPR also scores ribbed wall panels, ceiling vents, round signs and car lights up to ~0.7 on single views (offline
+# 640x480: 63-85% of the remaining false mask area, each hit held ~25 frames by tracking and lookahead). Real plates
+# almost always have an EgoBlur candidate (>= 0.1) on the same box or were accepted in one of the last MEMORY_CALLS
+# full-frame calls; the rest get a zoomed look (~3x crop at 320), which finds nothing on 90% of those false boxes.
+# The memory spans ~0.5 s (the life of a track) because the zoomed crop cannot confirm the few glyphs of a plate
+# leaving the frame: with only the previous call remembered, one missed detection broke the chain and an edge-cut
+# green plate went unmasked for 5 frames offline.
+ZOOM_CAP = 16         # crops per frame in the zoomed check; HyperLPR boxes over the cap are kept unchecked
+MEMORY_CALLS = 4      # full-frame calls whose accepted plates count as a second opinion (detection every 3rd frame)
+# A weak EgoBlur plate must also be small in EgoBlur's own input (source px x min(1, gen1 side / long side)): every
+# real plate taller than 16 px there scored >= 0.3 (rfm-02: 72 of 72 boxes of 20-30 px, e.g. a 24-px green NEV plate at
+# 0.84-0.94; weak real plates were <= 13.6 px), while the weak boxes HyperLPR's zoom then confirmed on 4K shop signs
+# were 18-22 px (BOSCH, 26% of 4K false area).
+GEN1_WEAK_MAX_PX = 16
+# Frames the face model sees shrunk (long side > lite_face_side, e.g. 4K at 960): a face below FACE_RECHECK must be found
+# again on a native-resolution crop (LOCAL_FACE_SIDE, like the tracker's rechecks). 4K: a bus wheel at 0.20-0.22 and a
+# brick pillar at 0.33 (16% of 4K false area) gave no face at all there; real faces were confirmed 453 of 454 times
+# (rfm-03 shrunk to 480; the miss was a half-hidden face). At most FACE_RECHECK_LIMIT per frame (~2-3 ms each), lowest
+# score first; faces over the limit are kept.
+FACE_RECHECK, FACE_RECHECK_LIMIT = 0.5, 2
+PLATE_BATCH = 8      # HyperLPR views run in chunks of this size, so only batch 1 and 8 sessions ever exist
 
 
 def _shrink(pixels, width, height):
@@ -119,11 +151,19 @@ class Detector:
         # Weak EgoBlur plates (this score up to GEN1_ACCEPT) count when HyperLPR agrees; optionally zoomed. 0 = off.
         self.gen1_confirm = float(config.get("lite_gen1_confirm", 0.1) or 0)
         self.gen1_zoom = bool(config.get("lite_gen1_zoom", True))
+        # Full-frame HyperLPR boxes need a second opinion (see ZOOM_CAP); plates accepted by the last MEMORY_CALLS
+        # full-frame calls count as one, so a plate is zoom-checked when it appears, not on every detection frame.
+        self.plate_confirm = config.get("lite_plate_confirm") is not False  # missing or None (not forwarded) = on
+        self._recent_plates = deque(maxlen=MEMORY_CALLS)
         # Experiment overrides of the shape rules above.
         self.plate_min_aspect = float(config.get("lite_plate_min_aspect", PLATE_MIN_ASPECT))
         self.plate_max_height = float(config.get("lite_plate_max_height", PLATE_MAX_HEIGHT))
         self.plate_edge_exempt = bool(config.get("lite_plate_edge_exempt", True))
         self.weak_face_max_px = float(config.get("lite_weak_face_max_px", WEAK_FACE_MAX_PX))
+        self.gen1_weak_max_px = float(config.get("lite_gen1_weak_max_px", GEN1_WEAK_MAX_PX))  # 0 = off
+        self.face_recheck = float(config.get("lite_face_recheck", FACE_RECHECK))  # 0 = off
+        self.face_retry_side = int(config.get("lite_face_recheck_side", LOCAL_FACE_RETRY_SIDE) or 0)  # 0 = off
+        self.face_hold_seconds = float(config.get("lite_face_hold", FACE_HOLD_SECONDS))  # read by FrameRedactor
         # Distant 4K plates (~30x18 px) vanish in HyperLPR's 320 input; optionally run EgoBlur on large frames only.
         self.gen1_min_side, self.gen1 = int(config.get("lite_gen1_min_side") or 0), None
         if self.gen1_min_side:
@@ -180,8 +220,8 @@ class Detector:
     def _face_session(self, height, width):
         key = (height, width)
         if key not in self.face_sessions:
-            # One full-frame shape plus the local recheck shape; source size changes replace the oldest.
-            if len(self.face_sessions) == 2:
+            # One full-frame shape plus the local recheck shape(s); source size changes replace the oldest.
+            if len(self.face_sessions) == (3 if self.face_retry_side else 2):
                 self.face_sessions.pop(next(iter(self.face_sessions)))
             self.face_sessions[key] = self._session(self.face_model, (("batch", 1), ("height", height), ("width", width)))
         self.face_sessions[key] = self.face_sessions.pop(key)
@@ -191,6 +231,10 @@ class Detector:
         if batch not in self.plate_sessions:
             self.plate_sessions[batch] = self._session(self.plate_model, (("batch", batch),))
         return self.plate_sessions[batch]
+
+    def forget_scene(self):
+        """FrameRedactor calls this on a scene reset (new job, cut, gap, size change): old plates vouch for nothing."""
+        self._recent_plates.clear()
 
     def detect(self, rgb):
         return [detection.box for detection in self.detect_regions(rgb)]
@@ -202,24 +246,54 @@ class Detector:
         place = _placement(width, height)
         found = []
         if kind != "plate":
-            found += [d for d in self._faces(pixels, small=local and not full_frame)
-                      if d.score >= self.face_accept and self._face_plausible(d.box, d.score, place)]
+            small = local and not full_frame
+            faces = [d for d in self._faces(pixels, small=small)
+                     if d.score >= self.face_accept and self._face_plausible(d.box, d.score, place)]
+            if self.face_recheck and not small and max(height, width) > self.face_side:
+                faces = self._faces_rechecked(pixels, faces)
+            if (small and kind == "face" and self.face_retry_side
+                    and not any(d.box[0] <= width / 2 <= d.box[2] and d.box[1] <= height / 2 <= d.box[3] for d in faces)):
+                faces += [d for d in self._faces(pixels, small=True, side=self.face_retry_side)
+                          if d.score >= self.face_accept and self._face_plausible(d.box, d.score, place)
+                          and not any(_iou(d.box, f.box) >= .3 for f in faces)]
+            found += faces
         if kind != "face":
             gen1 = self.gen1 is not None and not local and max(height, width) >= self.gen1_min_side
             plates = [d for d in self._plates(pixels, local=local, gen1=gen1)
                       if d.score >= self.plate_accept and self._plate_shaped(d.box, d.score, place)]
-            found += plates
+            candidates = []
             if gen1:
                 with measure(self, "forward-primary-plate"):
                     candidates = self.gen1.candidates(pixels, kind="plate")
+            # Rechecks (local crops) only extend existing tracks and are already zoomed views: no second opinion there.
+            unconfirmed = []
+            if self.plate_confirm and not local:
+                seen = [g.box for g in candidates if g.score >= max(self.gen1_confirm, 0.1)]
+                seen += [box for call in self._recent_plates for box in call]
+                unconfirmed = [p for p in plates if not any(_iou(p.box, box) >= .2 for box in seen)]
+            found += [p for p in plates if not any(p is u for u in unconfirmed)]
+            zoom = []
+            if gen1:
                 found += [d for d in candidates if d.score >= GEN1_ACCEPT]
                 if self.gen1_confirm:
-                    weak = [d for d in candidates if self.gen1_confirm <= d.score < GEN1_ACCEPT]
+                    gen1_scale = min(1.0, self.gen1.max_side / max(height, width))
+                    weak = [d for d in candidates if self.gen1_confirm <= d.score < GEN1_ACCEPT
+                            and (not self.gen1_weak_max_px or (d.box[3] - d.box[1]) * gen1_scale <= self.gen1_weak_max_px)]
                     agreed = [d for d in weak if any(_iou(d.box, p.box) >= .2 for p in plates)]
-                    rest = [d for d in weak if not any(d is a for a in agreed)]
-                    if self.gen1_zoom and rest:
-                        agreed += self._zoom_confirmed(pixels, rest, place)
                     found += agreed
+                    if self.gen1_zoom:
+                        zoom = sorted((d for d in weak if not any(d is a for a in agreed)), key=lambda d: -d.score)[:ZOOM_LIMIT]
+            over = []
+            if zoom or unconfirmed:
+                # One batched zoomed HyperLPR call for both kinds of doubtful box.
+                asked = zoom + unconfirmed[:max(0, ZOOM_CAP - len(zoom))]
+                found += [d for d, ok in zip(asked, self._zoom_confirmed(pixels, [d.box for d in asked], place),
+                                             strict=True) if ok]
+                over = unconfirmed[len(asked) - len(zoom):]
+                found += over  # over the cap: kept unchecked, and not remembered, so a later call checks them
+            if kind is None and not local:
+                # Only the joint detections, in frame order: lookahead discovery (kind="plate") runs on older frames.
+                self._recent_plates.append([d.box for d in found if d.kind == "plate" and not any(d is o for o in over)])
         ys = place[3]
         boxes = []
         for detection in found:
@@ -253,44 +327,76 @@ class Detector:
         at_640 = min(640, max(frame_w, frame_h)) / max(frame_w, frame_h)
         return (box[3] - box[1]) * ys * at_640 <= self.weak_face_max_px
 
-    def _zoom_confirmed(self, pixels, candidates, place):
-        """HyperLPR on a ~3x crop around each weak EgoBlur plate, scaled to 320: keep it if a plate-shaped box agrees.
+    def _faces_rechecked(self, pixels, faces):
+        """Keep a face below `face_recheck` only if YOLO finds it again (IoU >= 0.2) on a square ~3x crop at 160."""
+        height, width = pixels.shape[:2]
+        doubtful = sorted((d for d in faces if d.score < self.face_recheck), key=lambda d: d.score)[:FACE_RECHECK_LIMIT]
+        dropped = []
+        for detection in doubtful:
+            x1, y1, x2, y2 = detection.box
+            # Square and shifted inside the frame, so the local face session keeps its single 160x160 shape.
+            size = int(min(max(96.0, 3 * max(x2 - x1, y2 - y1)), width, height))
+            left = min(max(0, int((x1 + x2 - size) // 2)), width - size)
+            top = min(max(0, int((y1 + y2 - size) // 2)), height - size)
+            if not any(d.score >= self.face_accept and _iou(detection.box, (d.box[0] + left, d.box[1] + top,
+                                                                          d.box[2] + left, d.box[3] + top)) >= .2
+                       for d in self._faces(pixels[top:top + size, left:left + size], small=True)):
+                dropped.append(detection)
+        return [d for d in faces if not any(d is x for x in dropped)]
+
+    def _zoom_confirmed(self, pixels, boxes, place):
+        """HyperLPR on a ~3x crop around each box, scaled to 320, all crops in the fixed batch sizes (1 or PLATE_BATCH):
+        per box, whether a plate-shaped box with IoU >= 0.2 comes back.
 
         Full frames only (`place` describes the frame); counted under the forward-detail-plate stage."""
         height, width = pixels.shape[:2]
-        session, confirmed = self._plate_session(1), []
-        for detection in sorted(candidates, key=lambda d: -d.score)[:ZOOM_LIMIT]:
-            x1, y1, x2, y2 = detection.box
-            size = max(96.0, 3 * max(x2 - x1, y2 - y1))
-            left, top = max(0, int((x1 + x2 - size) // 2)), max(0, int((y1 + y2 - size) // 2))
-            right = min(width, math.ceil((x1 + x2 + size) / 2))
-            bottom = min(height, math.ceil((y1 + y2 + size) / 2))
-            w, h = right - left, bottom - top
-            if w < 4 or h < 4:
-                continue
-            scale = min(320 / w, 320 / h)
-            rw, rh = max(1, round(w * scale)), max(1, round(h * scale))
-            pl, pt = (320 - rw) // 2, (320 - rh) // 2
-            with torch.cuda.stream(self.stream):
-                pixels.record_stream(self.stream)
-                canvas = pad(_shrink(pixels[top:bottom, left:right], rw, rh), pl, 320 - rw - pl, pt, 320 - rh - pt)
-                prediction = run(session, blob(canvas, 1 / 255), self.stream, timing=self,
-                                 stage="forward-detail-plate")[0]
-            for plate in decode_plates(prediction, w, h, rw, rh, pl, pt):
+        tensors, layouts = [], []
+        with torch.cuda.stream(self.stream):
+            pixels.record_stream(self.stream)
+            with measure(self, "prepare-detail"):
+                for index, (x1, y1, x2, y2) in enumerate(boxes):
+                    size = max(96.0, 3 * max(x2 - x1, y2 - y1))
+                    left, top = max(0, int((x1 + x2 - size) // 2)), max(0, int((y1 + y2 - size) // 2))
+                    right = min(width, math.ceil((x1 + x2 + size) / 2))
+                    bottom = min(height, math.ceil((y1 + y2 + size) / 2))
+                    w, h = right - left, bottom - top
+                    if w < 4 or h < 4:
+                        continue
+                    scale = min(320 / w, 320 / h)
+                    rw, rh = max(1, round(w * scale)), max(1, round(h * scale))
+                    pl, pt = (320 - rw) // 2, (320 - rh) // 2
+                    canvas = pad(_shrink(pixels[top:bottom, left:right], rw, rh), pl, 320 - rw - pl, pt, 320 - rh - pt)
+                    tensors.append(blob(canvas, 1 / 255))
+                    layouts.append((index, left, top, w, h, rw, rh, pl, pt))
+            outputs = []
+            for start in range(0, len(tensors), PLATE_BATCH):
+                chunk = tensors[start:start + PLATE_BATCH]
+                size = 1 if len(tensors) == 1 else PLATE_BATCH
+                with measure(self, "prepare-detail"):
+                    batch = torch.cat(chunk + chunk[:1] * (size - len(chunk))) if size > 1 else chunk[0]
+                outputs.append(run(self._plate_session(size), batch, self.stream, timing=self,
+                                   stage="forward-detail-plate")[0][:len(chunk)])
+        confirmed = [False] * len(boxes)
+        if not outputs:
+            return confirmed
+        predictions = np.concatenate(outputs) if len(outputs) > 1 else outputs[0]
+        for row, (index, left, top, w, h, rw, rh, pl, pt) in enumerate(layouts):
+            for plate in decode_plates(predictions[row:row + 1], w, h, rw, rh, pl, pt):
                 a, b, c, e = plate.box
                 found = (a + left, b + top, c + left, e + top)
                 if (plate.score >= self.plate_accept and self._plate_shaped(found, plate.score, place)
-                        and _iou(detection.box, found) >= .2):
-                    confirmed.append(detection)
+                        and _iou(boxes[index], found) >= .2):
+                    confirmed[index] = True
                     break
         return confirmed
 
-    def _faces(self, pixels, *, small):
+    def _faces(self, pixels, *, small, side=None):
         height, width = pixels.shape[:2]
-        side = LOCAL_FACE_SIDE if small else max(32, ((min(self.face_side, max(height, width)) + 31) // 32) * 32)
+        square = side is not None  # the retry pads to one square shape, so it adds a single session
+        side = side or (LOCAL_FACE_SIDE if small else max(32, ((min(self.face_side, max(height, width)) + 31) // 32) * 32))
         scale = side / max(height, width)
         rw, rh = max(1, round(width * scale)), max(1, round(height * scale))
-        dx, dy = (side - rw) % 32, (side - rh) % 32
+        dx, dy = (side - rw, side - rh) if square else ((side - rw) % 32, (side - rh) % 32)
         left, top = round(dx / 2 - 0.1), round(dy / 2 - 0.1)
         with torch.cuda.stream(self.stream):
             pixels.record_stream(self.stream)

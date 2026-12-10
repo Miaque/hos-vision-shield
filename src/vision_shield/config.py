@@ -57,6 +57,8 @@ class Settings(BaseSettings):
     # lite：EgoBlur 车牌分数在该值到 0.3 之间时，要 HyperLPR 同框（或放大复查）确认才遮；0 = 不收弱框。
     lite_gen1_confirm: Annotated[float, Field(ge=0, le=0.3, allow_inf_nan=False)] = 0.1
     lite_gen1_zoom: bool = True
+    # lite：整帧检测里 HyperLPR 的框要有第二意见才遮（同框有 EgoBlur 候选、最近 4 次整帧检测里已接受过、或放大约 3 倍复查确认）。
+    lite_plate_confirm: bool = True
     # 文件任务 CPU 编码（libx264）预设：slow 体积最小最慢；检测提速后编码可能成为瓶颈。实时流固定 ultrafast。
     # CPU 路径把编码和写出放到单独线程，与下一帧的检测并行；遮挡结果和帧顺序不变。GPU 路径不受影响。
     cpu_output_thread: bool = False
