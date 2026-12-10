@@ -29,7 +29,7 @@ def _async_device_moves(model, *, graph=None):
 class _HalfPlate(torch.nn.Module):
     """Keep the original graph and float normalization while using half model weights."""
 
-    def __init__(self, model):
+    def __init__(self, model, *, precapture_local=True):
         super().__init__()
         self.model = model
         core = model.model.model
@@ -38,8 +38,19 @@ class _HalfPlate(torch.nn.Module):
         core.pixel_mean, core.pixel_std = mean, std
         # Internal transfers target CUDA; their consumers remain ordered on the model stream.
         self._forward = _async_device_moves(model)
-        from vision_shield.detection.plate_graph import GraphedPlate
+        from vision_shield.detection.plate_graph import GraphedPlate, LOCAL_SHAPES
         self._graphed = GraphedPlate(model)
+        # Capture every local-confirm shape now, before any stream starts, instead of falling back to the eager
+        # backbone mid-stream. Same context as the live calls (Detector.candidates).
+        # Callers that only run full frames (lite) skip this and keep the memory.
+        device = core.pixel_mean.device
+        if device.type == "cuda" and precapture_local:
+            with torch.inference_mode(), torch.jit.optimized_execution(False):
+                for _, _, height, width in sorted(LOCAL_SHAPES):
+                    self(torch.zeros((3, height, width), dtype=torch.uint8, device=device))
+            if not LOCAL_SHAPES <= {key[0] for key in self._graphed.cache}:
+                # The export did not produce the assumed padded shapes: drop the warm-up graphs and keep the lazy path.
+                self._graphed.cache.clear()
 
     def forward(self, pixels):
         with torch.autocast("cuda", dtype=torch.float16):

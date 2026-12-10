@@ -19,9 +19,18 @@ def verify_models(config: dict) -> list[dict]:
     """按后端选择既有清单，逐个流式校验权重哈希和可读权限。"""
     backend = config["detection_backend"]
     selected = []
-    if backend in {"quality", "quality_yolo", "cpu"}:
+    if backend in {"quality", "quality_yolo", "fast", "cpu"}:
         selected += [("YuNet人脸", Path(config["face_model_path"]), "cpu-manifest.json", "yunet_face.onnx"),
                      ("HyperLPR车牌", Path(config["plate_model_path"]), "cpu-manifest.json", "hyperlpr_plate.onnx")]
+    if backend == "lite":
+        from vision_shield.detection.yolo import MODEL_PATH
+        selected += [("HyperLPR车牌", Path(config["plate_model_path"]), "cpu-manifest.json", "hyperlpr_plate.onnx"),
+                     ("YOLO人脸", MODEL_PATH, "manifest.json", MODEL_PATH.name)]
+        if config.get("lite_gen1_min_side"):
+            selected += [("EgoBlur车牌", Path(config["egoblur_plate_model_path"]), "manifest.json", "license_plate.jit")]
+    if backend == "fast":
+        from vision_shield.detection.yolo import MODEL_PATH
+        selected += [("YOLO人脸", MODEL_PATH, "manifest.json", MODEL_PATH.name)]
     if backend == "quality_yolo":
         from vision_shield.detection.yolo import MODEL_PATH
         selected += [("YOLO人脸", MODEL_PATH, "manifest.json", MODEL_PATH.name),
@@ -84,7 +93,7 @@ def run_inference(config: dict, detector=None) -> dict:
     primary = getattr(detector, "primary", detector)
     model_devices = sorted({tensor.device.type for model in getattr(primary, "models", []) if model is not None
                             for tensor in (*model.parameters(), *model.buffers())})
-    if config["detection_backend"] != "cpu" and model_devices != [device]:
+    if config["detection_backend"] not in {"cpu", "fast", "lite"} and model_devices != [device]:
         raise PreflightError("模型预检失败：模型与请求设备不一致")
     boxes = torch.tensor([[0., 0., 2., 2.], [0., 0., 1., 1.]], device=device)
     scores = torch.tensor([0.9, 0.8], device=device)
@@ -98,6 +107,10 @@ def run_inference(config: dict, detector=None) -> dict:
         report["primary_face_providers"] = primary.providers
         if primary.providers != ["CUDAExecutionProvider"]:
             raise PreflightError("模型预检失败：主模型人脸未在 CUDA 执行")
+    if config["detection_backend"] == "lite":
+        report["lite_providers"], report["lite_precision"] = detector.providers, detector.precision
+        if detector.providers != ["CUDAExecutionProvider"] * 2:
+            raise PreflightError("模型预检失败：lite 模型未在 CUDA 执行")
     if config["detection_backend"] in {"quality", "quality_yolo"}:
         report["detail_providers"] = getattr(detector.detail, "providers", ["OpenCV CPU", "OpenCV CPU"])
         if device == "cuda" and report["detail_providers"] != ["CUDAExecutionProvider"] * 2:

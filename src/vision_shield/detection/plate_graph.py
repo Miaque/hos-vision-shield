@@ -9,6 +9,18 @@ _library = torch.library.Library('vision_shield_plate', 'DEF')
 _library.define('backbone(Tensor pixels, int owner) -> (Tensor, Tensor, Tensor, Tensor, Tensor)')
 _library.impl('backbone', lambda pixels, owner: _owners[owner].replay(pixels), 'CUDA')
 
+# Local plate confirms resize their crop to a 320-pixel long side (quality.py local confirm, redaction.py local
+# recheck) and Gen1 pads both sides to multiples of 32, so the backbone only ever sees these 19 local shapes.
+# They are captured once at load; before this, every local shape after the second one ran the eager backbone
+# (~1460 kernels, about 11 ms of host time per call).
+LOCAL_SHAPES = frozenset({(1, 3, 320, 32 * k) for k in range(1, 11)} | {(1, 3, 32 * k, 320) for k in range(1, 10)})
+MAX_OTHER_SHAPES = 2
+
+
+def admits(shape, cached_shapes):
+    """Local shapes are always graphed; at most MAX_OTHER_SHAPES other shapes (full frames) are, the rest stay eager."""
+    return shape in LOCAL_SHAPES or sum(other not in LOCAL_SHAPES for other in cached_shapes) < MAX_OTHER_SHAPES
+
 
 def replace_backbone(graph, owner):
     calls = [node for node in graph.nodes() if node.kind() == 'prim::CallMethod'
@@ -37,6 +49,8 @@ class GraphedPlate:
 
         self.model, self.backbone = model.model, model.model.model.backbone
         self.cache = {}
+        self.pool = None  # one memory pool shared by all captured graphs (created at the first capture)
+        self.stats = dict(replays=0, captures=0, eager=0)
         _owners[id(self)] = self
         # shortcut: fixed Gen1 wrapper; graph guards must be reviewed when changing model exports.
         graph = replace_backbone(self.model.forward.graph.copy(), id(self))
@@ -48,9 +62,11 @@ class GraphedPlate:
     def replay(self, pixels):
         key = (tuple(pixels.shape), pixels.dtype, pixels.device)
         if key not in self.cache:
-            # Keep the startup/local and full-frame shapes; other shapes retain the exact eager path.
-            if len(self.cache) == 2:
+            # Local shapes and up to two full-frame shapes are graphed; other shapes keep the exact eager path.
+            if not admits(key[0], [cached[0] for cached in self.cache]):
+                self.stats['eager'] += 1
                 return self.backbone(pixels)
+            self.stats['captures'] += 1
             static = torch.empty_like(pixels)
             static.copy_(pixels)
             stream = torch.cuda.Stream(device=pixels.device)
@@ -60,10 +76,15 @@ class GraphedPlate:
                     self.backbone(static)
             torch.cuda.current_stream(pixels.device).wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, capture_error_mode='thread_local'):
+            if self.pool is None:
+                self.pool = torch.cuda.graph_pool_handle()
+            # Shared pool: one graph's replay may reuse another graph's output memory. Safe because every replay
+            # below clones its outputs immediately, and Gen1 runs on the single detection thread only.
+            with torch.cuda.graph(graph, pool=self.pool, capture_error_mode='thread_local'):
                 output = self.backbone(static)
             self.cache[key] = static, graph, output
         static, graph, output = self.cache[key]
+        self.stats['replays'] += 1
         static.copy_(pixels)
         graph.replay()
         # Fresh outputs prevent a later replay or downstream in-place work from changing older results.
