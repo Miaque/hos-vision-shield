@@ -64,6 +64,6 @@ VID-06 的说明：3 个视频抢 2 个槽位，被挤到第三个的分别是 m
 
 ## 4. 执行中发现的环境问题
 
-1. **测试环境的 main 跑不了离线视频。** main 的 `compose.test.yaml` 只给 file-worker 映射一张卡，580 驱动下容器内 NVDEC 硬解失败（`InvalidDataError`），所有视频任务都 `processing_failed`。本分支的 `compose.test.yaml` 已经改成整卡映射，和 stream-worker 相同。对照时两个版本都叠加了一份内容相同的 compose 覆盖文件（只改 file-worker 的设备映射）。main-nvdecfail 是叠加覆盖之前跑的那一轮，作废，只拿来当对照轮。
+1. **测试环境跑不了离线视频。** `compose.test.yaml` 只给 file-worker 映射一张卡，580 驱动下容器内 NVDEC 硬解失败（`InvalidDataError`），所有视频任务都 `processing_failed`。这个文件在 main 和本分支里完全相同，两边都有这个问题。对照时两个版本都叠加了一份内容相同的 compose 覆盖文件（只改 file-worker 的设备映射）。main-nvdecfail 是叠加覆盖之前跑的那一轮，作废，只拿来当对照轮。
 2. 共享服务器上 18080 和 28080 端口被占，工具的素材服务和断流代理改用 `--media-port 38080 --proxy-port 38554`。
 3. 测试服务器访问 GitHub 原来配的代理端口已失效，部署时临时改用别的方式拉代码，不影响被测代码。

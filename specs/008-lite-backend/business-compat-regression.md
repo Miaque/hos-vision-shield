@@ -123,7 +123,7 @@ harness compare /work/main.json /work/lite.json --control /work/main2.json --out
 ### 5.1 2026-12-14 实跑时补充的注意事项
 
 - **main 对照轮**：同一 main 部署再跑一轮（例如 `run_round main2 main`），比较时加 `--control /work/main2.json`。以下字段 main 自己两次运行就会不同，不加对照轮会被误报为不一致：并发派发先后（`dispatch_s`）、排队任务被取消前是否已派发（`dispatch_pending`，reconciler 每 5 秒扫描一次）、流统计里值为 0 时不输出的音频计数、源不可达的重试间隔观测值、慢请求 408 的 `error` 字段。两轮还没覆盖到的波动，按 `compat-results/README.md` 的方法对照代码复核。
-- **测试环境 file-worker 硬解**：main 的 `compose.test.yaml` 只给 file-worker 映射一张卡，580 驱动下容器内 NVDEC 失败，所有视频任务都 `processing_failed`。比较 main 时，先给 file-worker 叠一份和 stream-worker 相同的整卡映射覆盖文件（`devices: !override` 加 `count: all`，再加 `CUDA_VISIBLE_DEVICES: ${GPU_DEVICE_ID}`），用 `up -d --no-deps file-worker` 重建；两个版本都叠同一份。本分支的 `compose.test.yaml` 已经包含这项修改。
+- **测试环境 file-worker 硬解**：`compose.test.yaml`（main 和本分支相同）只给 file-worker 映射一张卡，580 驱动下容器内 NVDEC 失败，所有视频任务都 `processing_failed`。两轮比较之前，都先给 file-worker 叠一份和 stream-worker 相同的整卡映射覆盖文件（`devices: !override` 加 `count: all`，再加 `CUDA_VISIBLE_DEVICES: ${GPU_DEVICE_ID}`），用 `up -d --no-deps file-worker` 重建；两个版本都叠同一份。部署脚本每次部署都会重建 file-worker，部署后要再叠一次。
 - **端口**：共享服务器上默认的 18080 / 18554 可能已被占用，先用 `ss -ltn` 查，再用 `--media-port` / `--proxy-port` 换成空闲端口（这次用 38080 / 38554）。
 - `--label` 只能含字母、数字、下划线（例如 `branch_qy`，不能写 `branch-qy`）。
 - 部署脚本会重建 worker。要在同一分支上先测默认后端、再测 lite：部署时在命令前加 `DETECTION_BACKEND=quality_yolo`，shell 变量优先于 env 文件；测完再不带这个变量执行一次 `up -d --no-deps file-worker stream-worker`，切回 env 文件里的 lite。`restart` 不会重读配置，必须用 `up -d` 重建容器。
