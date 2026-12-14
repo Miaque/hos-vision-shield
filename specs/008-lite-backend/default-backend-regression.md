@@ -221,41 +221,58 @@ PYTHONPATH=src <主检出>/.venv/Scripts/python.exe -m pytest tests/unit/<文件
 
 这些测试都用假模型，在 CPU 上跑。它们不录制真实的 CUDA Graph，不能证明第 1～3 行的遮挡框一致、启动时间或显存。没有跑整套测试，也没有跑标了 integration 的测试。
 
-## 6. 结果记录（待填）
+## 6. 结果记录（2026-12-14 实测）
 
-环境：测试服务器，卡号 ____，驱动 ____，镜像 `vision-shield-test:cu130`，main 提交 ____，分支提交 ____，`DEBUG=____`。
+环境：测试服务器 RTX 5090，驱动 580.173.02，测量卡 3 号（`GPU_DEVICE_ID` 写的是这张卡的 UUID；7 号卡当天被别的任务占满）。镜像 `vision-shield-test:cu130`。main 提交 `d023531`，分支提交 `a9ac75a`（`fix/pr2-business-compat`，含本方案全部修复）。`DEBUG=false`。两个版本用同一张卡、同一批视频（`rfm-01/02/03` 为 640×480 / 960×268，4K 样例为 3840×1080、297 帧）、同一个脚本文件，脚本里显式指定 `quality_yolo`。卡上同时有其他用户的常驻进程（约 12 GB，全程不变），会让帧率有波动，显存读数已按 `baseline` 扣除。
 
-遮挡框（`diff` 的 `verdict` / 不同帧数 / `changed_pixels`）：
+**环境偏差（两个版本相同）**：测试环境的 file-worker 是单卡映射，580 驱动下容器内 NVDEC 硬解失败（`InvalidDataError`）。main 的测试环境因此跑不了任何离线视频，这是 main 本身就有的问题。本分支的 `compose.test.yaml` 已经给 file-worker 换成和 stream-worker 一样的整卡映射加 `CUDA_VISIBLE_DEVICES`。这次两个版本都额外叠加了一份内容相同的 compose 覆盖文件（只改 file-worker 的设备映射），main 因此也能硬解；对本分支它不改变任何东西。
+
+遮挡框（`diff` 的 `verdict` / 不同帧数 / `changed_pixels`，4 个视频合计 5175 帧）：
 
 | 调度 | main-1 对 main-2 | branch-1 对 branch-2 | main-1 对 branch-1 |
 |---|---|---|---|
-| 文件默认（间隔 1 + template） | | | |
-| 实时流默认（间隔 3 + flow） | | | |
-| 间隔 3 + template | | | |
+| 文件默认（间隔 1 + template） | identical / 0 / 0 | identical / 0 / 0 | **identical / 0 / 0** |
+| 实时流默认（间隔 3 + flow） | identical / 0 / 0 | identical / 0 / 0 | **identical / 0 / 0** |
+| 间隔 3 + template | identical / 0 / 0 | identical / 0 / 0 | different / 80 / 13162 |
 
-冷启动、显存、文件管线帧率（`summary.json`，两遍都填）：
+间隔 3 + template 的 80 帧：rfm-01 有 72 帧（26 帧亚像素、多 9 个框、配对框最大差 8.4 像素），4K 样例有 8 帧（各多 1 个框）；rfm-02、rfm-03 逐框一致。`only_first` 全为 0，即本分支没有丢掉 main 任何一个框，只多不少，与表第 4 行（切场景后立即重检）的预期一致。
 
-| 项目 | main | 本分支 |
-|---|---|---|
-| `startup.model_load_seconds` | | |
-| `startup.warmup_seconds` | | |
-| `startup.total_seconds` | | |
-| `plate_graphs.after_startup` / `at_end` | | |
-| `vram_mib.after_startup` − `baseline` | | |
-| `vram_mib.peak_above_baseline` | | |
-| `vram_mib.torch_peak_reserved` | | |
-| `fps` rfm-01 / rfm-02 / rfm-03 / 4K（文件默认） | | |
-| `fps` rfm-01 / rfm-02 / rfm-03 / 4K（间隔 3 + flow） | | |
-
-服务级：
+冷启动、显存、文件管线帧率（`summary.json`，两遍用“/”隔开；显存单位 MiB）：
 
 | 项目 | main | 本分支 |
 |---|---|---|
-| 5 个 GPU worker 启动到预检通过（秒） | | |
-| 空闲整卡显存（MiB） | | |
-| 实时流 1 / 2 / 3 路帧率（各源） | | |
-| 实时流延迟 p50 / p95 | | |
-| 负载下整卡显存峰值（MiB） | | |
+| `startup.model_load_seconds` | 1.5～1.8 | 4.5～6.0（含预录 19 种图） |
+| `startup.warmup_seconds` | 2.0～2.2 | 0.7～1.1 |
+| `startup.total_seconds` | 15.2～15.6 | 15.6～19.8 |
+| `plate_graphs.after_startup` / `at_end` | 1 / 2 | 19 / 21 |
+| `vram_mib.after_startup` − `baseline` | 1522 | 1807（+285） |
+| `vram_mib.peak_above_baseline` | 文件 3539 / 3571，流 3735 / 3791，tmpl3 3449 / 3481 | 文件 3657 / 3665，流 3819 / 3725，tmpl3 3565 / 3571 |
+| `vram_mib.torch_peak_reserved` | 文件 1238，流 1400，tmpl3 1242 | 文件 1222，流 1326，tmpl3 1222 |
+| `fps` rfm-01 / 02 / 03 / 4K（文件默认） | 29.6/27.5/26.1/10.2，27.4/22.8/20.7/10.1 | 31.3/28.4/29.3/10.1，22.2/21.4/21.2/9.3 |
+| `fps` rfm-01 / 02 / 03 / 4K（间隔 3 + flow） | 31.0/24.4/28.2/12.1，30.8/22.1/30.2/12.9 | 27.1/27.6/29.4/11.4，26.4/24.5/19.8/11.2 |
+| 线程数（torch / OpenCV） | 4 / 2 | 4 / 2 |
+
+`package_sha256`：main 两遍都是 `cdccd134…`，本分支两遍都是 `8db941bb…`，确认两边是不同的代码。本分支 `stats.eager`：文件默认 297、实时流默认 154、tmpl3 100，都出现在 4K 样例上（整帧 Gen1 不在预录的 19 种尺寸里，走 eager）。
+
+服务级（`restart` 后第二次启动，全部 worker 空闲）：
+
+| 项目 | main | 本分支（quality_yolo） | 本分支（lite，参考） |
+|---|---|---|---|
+| 5 个 GPU worker 启动到预检通过（秒） | 23.1 / 24.7 / 23.1 / 23.1 / 23.3 | 27.4 / 27.7 / 26.6 / 26.8 / 26.4 | 27.9 / 27.6 / 24.8 / 24.6 / 23.7 |
+| 每个 worker 进程显存（MiB） | 1518 | 1802（+284） | 1278 |
+| 空闲整卡显存（MiB，含其他用户约 12056） | 19697 | 21116（+1419） | 18497 |
+| 实时流 1 / 2 / 3 路帧率、延迟、负载下显存峰值 | 未测 | 未测 | — |
+
+- 每进程 +284 MiB × 5 = 1420 MiB，与空闲整卡差 1419 MiB 吻合。
+- 启动时间离预检超时 120 秒、部署脚本 240 秒都很远。
+- 实时流吞吐（4.4）这次没有测：需要两个版本都改 `DEBUG=true` 再各部署一次；实时流帧率受源帧率（25 fps）封顶，两边都跟得上源时看不出差别。吞吐以上面文件管线的帧率为准。
+
+结论：
+
+1. 默认后端在文件默认和实时流默认两种调度下逐框一致；同版本两遍也逐框一致，说明比较本身是确定的。
+2. 间隔 3 + template 只多不少，是第 4 行有意的修复。
+3. 代价是每个 GPU worker 多约 285 MiB 显存、启动多 3～4 秒，来自第 1 行 `_HalfPlate` 无开关预录 19 种 CUDA Graph。
+4. 文件管线帧率两个版本的同版本波动（同一视频两遍相差最多约 30%）大于版本间差异，不能下“变快”或“变慢”的结论。
 
 ## 7. 怎么判读
 
