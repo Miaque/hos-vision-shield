@@ -50,6 +50,7 @@ def parser():
     compare.add_argument('main')
     compare.add_argument('lite')
     compare.add_argument('--out', required=True)
+    compare.add_argument('--control', help='同一 main 部署的另一轮结果，用来识别 main 自身波动的字段')
     commands.add_parser('list', help='列出用例目录与未覆盖项')
     return root
 
@@ -73,8 +74,9 @@ def main(argv=None):
         from tests.compat.compare import compare, render
         main_result = json.loads(Path(args.main).read_text(encoding='utf-8'))
         lite_result = json.loads(Path(args.lite).read_text(encoding='utf-8'))
-        Path(args.out).write_text(render(compare(main_result, lite_result), Path(args.main).name, Path(args.lite).name),
-                                  encoding='utf-8')
+        control = json.loads(Path(args.control).read_text(encoding='utf-8')) if args.control else None
+        Path(args.out).write_text(render(compare(main_result, lite_result, control), Path(args.main).name, Path(args.lite).name,
+                                         Path(args.control).name if args.control else None), encoding='utf-8')
         print(args.out)
         return 0
     if not args.base_url or not args.advertise_host:

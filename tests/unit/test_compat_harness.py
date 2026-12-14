@@ -85,6 +85,27 @@ def test_compare_case_missing_field_skip_error_inputs_and_preconditions():
     assert cmp.compare_case(CASE, same, _side({'a': 1}))['verdict'] == '一致'
 
 
+def test_control_run_separates_main_variation_from_real_differences():
+    main = _side({'s': {'stats_fields': ['a'], 'state': 'stopped'}, 'trace': {'time': {'retry_s': 1.0}}})
+    lite = _side({'s': {'stats_fields': ['a', 'b'], 'state': 'failed'}, 'trace': {'time': {'retry_s': 20.0}}})
+    control = _side({'s': {'stats_fields': ['a', 'b'], 'state': 'stopped'}, 'trace': {'time': {'retry_s': 18.0}}})
+    result = cmp.compare_case(CASE, main, lite, control)
+    assert result['diffs'] == [('s.state', 'stopped', 'failed')]
+    assert result['unstable'] == [('s.stats_fields', ['a'], ['a', 'b'], ['a', 'b']),
+                                  ('trace.time.retry_s', 1.0, 20.0, 18.0)]
+    assert result['verdict'] == '不一致'
+    lite['obs']['s']['state'] = 'stopped'
+    assert cmp.compare_case(CASE, main, lite, control)['verdict'] == '一致（差异属 main 自身波动）'
+    # 对照轮与 main 相同的字段、对照轮不可用时，差异照常计入
+    assert cmp.compare_case(CASE, main, lite, main)['verdict'] == '不一致'
+    assert cmp.compare_case(CASE, main, lite, dict(control, preconditions=['x']))['verdict'] == '不一致'
+    assert cmp.compare_case(CASE, main, lite, dict(control, status='error'))['verdict'] == '不一致'
+    report = cmp.compare(dict(cases={'IMG-01': main}), dict(cases={'IMG-01': lite}),
+                         dict(cases={'IMG-01': control}, deployment={'deployed_commit': 'abc'}))
+    text = cmp.render(report, control_name='main2.json')
+    assert 'main 对照轮：`main2.json`' in text and 'main 自身波动（不计入不一致）' in text
+
+
 def _deployment(backend, providers):
     env = {'DETECTION_BACKEND': backend, 'INFERENCE_DEVICE': 'cuda', 'DEBUG': 'false'}
     report = dict(backend=backend, **({'lite_providers': providers, 'lite_precision': 'fp16'} if backend == 'lite'

@@ -5,6 +5,8 @@
 - info：性能与分布（耗时、帧计数、轨迹、显存），只列出不判定；
 - time：业务时序（派发、取消/停止生效、失联判定、通知到达、重试间隔），|差| ≤ max(5 秒, 50%) 视为一致；
 - 其余：任务 id 按出现顺序编号、时间戳只留格式、本轮幂等键前缀统一后严格相等。
+- 可选的 main 对照轮（同一 main 部署再跑一轮）：某字段 main 两轮取值不同，且 lite 的取值等于对照轮取值（time 字段按上面的容差），
+  记为“main 自身波动”，单独列出、不计入不一致。对照轮该用例未正常执行、输入不同或前提未满足时不使用。
 """
 from tests.compat.catalogue import CASES, NOT_COVERED, REQUIREMENTS
 from tests.compat.normalize import normalize
@@ -39,10 +41,15 @@ def within(a, b):
     return type(a) is type(b) and a == b
 
 
-def compare_case(case, a, b):
+def same(kind, a, b):
+    return within(a, b) if kind == 'time' else a == b
+
+
+def compare_case(case, a, b, control=None):
     result = dict(id=case['id'], title=case['title'], area=case['area'], scenario=case['scenario'],
                   requires=case['requires'], main=normalize((a or {}).get('summary', [])),
-                  lite=normalize((b or {}).get('summary', [])), diffs=[], masked=[], infos=[], compared=0, notes=[])
+                  lite=normalize((b or {}).get('summary', [])), diffs=[], unstable=[], masked=[], infos=[], compared=0,
+                  notes=[])
     for label, side in (('main', a), ('lite', b)):
         if side is None:
             result['notes'].append(f'{label} 无该用例结果')
@@ -59,6 +66,9 @@ def compare_case(case, a, b):
         result['verdict'] = '输入不同'
         return result
     left, right = flatten(normalize(a.get('obs', {}))), flatten(normalize(b.get('obs', {})))
+    usable = (control is not None and control.get('status') not in ('skipped', 'error')
+              and control.get('inputs') == a.get('inputs') and not control.get('preconditions'))
+    third = flatten(normalize(control.get('obs', {}))) if usable else None
     for key in sorted(set(left) | set(right)):
         va, vb = left.get(key, MISSING), right.get(key, MISSING)
         kind = rule(key)
@@ -68,11 +78,20 @@ def compare_case(case, a, b):
             result['infos'].append((key, va, vb))
         else:
             result['compared'] += 1
-            if not (within(va, vb) if kind == 'time' else va == vb):
-                result['diffs'].append((key, va, vb))
+            if not same(kind, va, vb):
+                vc = third.get(key, MISSING) if third is not None else None
+                if third is not None and not same(kind, va, vc) and same(kind, vb, vc):
+                    result['unstable'].append((key, va, vb, vc))
+                else:
+                    result['diffs'].append((key, va, vb))
     for label, side in (('main', a), ('lite', b)):
         result['notes'] += [f'{label} 前提未满足：{text}' for text in side.get('preconditions', [])]
-    result['verdict'] = '前提不满足' if any('前提' in n for n in result['notes']) else ('一致' if not result['diffs'] else '不一致')
+    if any('前提' in n for n in result['notes']):
+        result['verdict'] = '前提不满足'
+    elif result['diffs']:
+        result['verdict'] = '不一致'
+    else:
+        result['verdict'] = '一致（差异属 main 自身波动）' if result['unstable'] else '一致'
     return result
 
 
@@ -117,9 +136,16 @@ def config_diff(a, b):
     return rows
 
 
-def compare(main, lite):
-    cases = [compare_case(case, main.get('cases', {}).get(case['id']), lite.get('cases', {}).get(case['id'])) for case in CASES]
+def consistent(verdict):
+    return verdict.startswith('一致')
+
+
+def compare(main, lite, control=None):
+    cases = [compare_case(case, main.get('cases', {}).get(case['id']), lite.get('cases', {}).get(case['id']),
+                          control.get('cases', {}).get(case['id']) if control else None) for case in CASES]
     return dict(main=main.get('deployment', {}), lite=lite.get('deployment', {}), cases=cases,
+                control=dict(deployed_commit=control.get('deployment', {}).get('deployed_commit'),
+                             started_at=control.get('deployment', {}).get('started_at')) if control else None,
                 config=config_diff(main.get('deployment', {}), lite.get('deployment', {})),
                 main_meta=dict(ended_at=main.get('ended_at'), foreign=main.get('notifications_foreign')),
                 lite_meta=dict(ended_at=lite.get('ended_at'), foreign=lite.get('notifications_foreign')),
@@ -134,14 +160,16 @@ def cell(value, limit=300):
     return text.replace('|', '\\|').replace('\n', '<br>')
 
 
-def render(report, main_name='main.json', lite_name='lite.json'):
+def render(report, main_name='main.json', lite_name='lite.json', control_name=None):
     main, lite = report['main'], report['lite']
     verdicts = {}
     for case in report['cases']:
         verdicts[case['verdict']] = verdicts.get(case['verdict'], 0) + 1
     lines = ['# main 与 DETECTION_BACKEND=lite 业务兼容回归报告', '',
              f'用例 {len(report["cases"])} 个，结论分布：' + '，'.join(f'{k} {v}' for k, v in sorted(verdicts.items())) + '。',
-             '遮挡框/像素/字节允许不同，不参与判定，见第 4 节；动态值按含义比较，规则见第 4 节开头。', '',
+             '遮挡框/像素/字节允许不同，不参与判定，见第 4 节；动态值按含义比较，规则见第 4 节开头。',
+             (f'main 对照轮：`{control_name}`（提交 {report["control"]["deployed_commit"]}，开始 {report["control"]["started_at"]}），'
+              '用来识别 main 自己两次运行就不同的字段。' if report.get('control') else '未提供 main 对照轮。'), '',
              '## 1. 部署事实', '', '| 项 | main | lite |', '|---|---|---|']
     for title, key in (('部署提交 SHA', 'deployed_commit'), ('部署分支/引用', 'deployed_ref'), ('回归工具提交 SHA', 'harness_commit'),
                        ('期望后端', 'expect_backend'), ('API 地址（脱敏）', 'base_url'), ('开始时间(UTC)', 'started_at'),
@@ -168,12 +196,13 @@ def render(report, main_name='main.json', lite_name='lite.json'):
     lines += ['', '## 2. 用例对照表', '', '| 用例 | main 实际结果 | 启用 lite 后实际结果 | 是否一致 | 证据 |', '|---|---|---|---|---|']
     for case in report['cases']:
         evidence = (f'`{main_name}` / `{lite_name}` → cases["{case["id"]}"]；比较 {case["compared"]} 项，差异 {len(case["diffs"])} 项，'
+                    + (f'main 自身波动 {len(case["unstable"])} 项，' if case['unstable'] else '') +
                     f'遮挡相关排除 {len(case["masked"])} 项' + (f'；{"；".join(case["notes"])}' if case['notes'] else ''))
         lines.append(f'| {case["id"]} {cell(case["title"])}（{case["area"]}/{case["scenario"]}） | '
                      f'{cell("；".join(case["main"]) or "-", 600)} | {cell("；".join(case["lite"]) or "-", 600)} | '
                      f'{case["verdict"]} | {cell(evidence, 600)} |')
     lines += ['', '## 3. 差异与执行问题明细', '']
-    problems = [case for case in report['cases'] if case['diffs'] or case['verdict'] not in ('一致',)]
+    problems = [case for case in report['cases'] if case['diffs'] or case['unstable'] or case['verdict'] != '一致']
     if not problems:
         lines.append('无。')
     for case in problems:
@@ -182,6 +211,9 @@ def render(report, main_name='main.json', lite_name='lite.json'):
         if case['diffs']:
             lines += ['', '| 字段 | main | lite |', '|---|---|---|']
             lines += [f'| {cell(k)} | {cell(a)} | {cell(b)} |' for k, a, b in case['diffs']]
+        if case['unstable']:
+            lines += ['', 'main 自身波动（不计入不一致）：', '', '| 字段 | main | lite | main 对照轮 |', '|---|---|---|---|']
+            lines += [f'| {cell(k)} | {cell(a)} | {cell(b)} | {cell(c)} |' for k, a, b, c in case['unstable']]
         lines.append('')
     lines += ['## 4. 按含义比较与排除的字段', '',
               '- 任务 id：按在观测中出现的顺序编号为 `<idN>` 后比较；时间戳 `YYYY-MM-DD HH:MM:SS` 只校验格式（替换为 `<ts>`），'
@@ -206,10 +238,10 @@ def render(report, main_name='main.json', lite_name='lite.json'):
         ran = [case for case in related if case['verdict'] not in ('未执行', '执行异常')]
         if not ran:
             status = '未覆盖（相关用例均未执行）'
-        elif all(case['verdict'] == '一致' for case in ran):
+        elif all(consistent(case['verdict']) for case in ran):
             status = '已执行且一致' + ('（部分用例未执行）' if len(ran) < len(related) else '')
         else:
-            status = '存在不一致或前提问题：' + '、'.join(case['id'] for case in ran if case['verdict'] != '一致')
+            status = '存在不一致或前提问题：' + '、'.join(case['id'] for case in ran if not consistent(case['verdict']))
         lines.append(f'| {text} | {"、".join(case["id"] for case in related)} | {status} |')
     lines += ['', '## 6. 未覆盖项', '', '### 6.1 设计上不覆盖（原因）', '', '| 编号 | 内容 | 原因 | 合并的候选用例 |', '|---|---|---|---|']
     lines += [f'| {item["id"]} | {cell(item["title"])} | {cell(item["reason"])} | {"、".join(item["merged_from"])} |' for item in NOT_COVERED]
