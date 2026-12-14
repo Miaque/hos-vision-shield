@@ -98,3 +98,43 @@ def test_production_mediamtx_uses_verified_artifact_and_absolute_timestamps():
     mediamtx = services["mediamtx"]
     assert mediamtx["image"] == artifact
     assert mediamtx["environment"]["MTX_PATHDEFAULTS_USEABSOLUTETIMESTAMP"] == "true"
+
+
+def test_cpu_image_installs_onnxruntime_for_fast_backend():
+    root = Path(__file__).resolve().parents[2]
+    project = tomllib.loads((root / "pyproject.toml").read_text("utf-8"))
+    fast = [Requirement(raw) for raw in project["project"]["optional-dependencies"]["fast"]]
+    runtime = next(requirement for requirement in fast if requirement.name == "onnxruntime")
+    lock = tomllib.loads((root / "uv.lock").read_text("utf-8"))
+    locked = next(package for package in lock["package"] if package["name"] == "onnxruntime")
+    assert locked["version"] in runtime.specifier
+    assert any("cp312" in wheel["url"] and "manylinux" in wheel["url"] and "x86_64" in wheel["url"]
+               for wheel in locked["wheels"])
+    # Only the CPU branch lacks onnxruntime-gpu; the fast backend imports onnxruntime when it loads.
+    cpu = re.search(r"(?m)^\s*cpu\) (uv sync [^;]*);;", (root / "deploy/Dockerfile").read_text("utf-8"))[1]
+    assert "--locked" in cpu and "--extra fast" in cpu and "--extra cuda" not in cpu
+    for backend in ("cu126", "cu130"):
+        assert re.search(r"(?m)^onnxruntime-gpu==", (root / f"deploy/requirements-{backend}.txt").read_text("utf-8"))
+
+
+def test_cpu_compose_passes_worker_detection_settings_with_code_defaults():
+    from vision_shield.config import Settings
+
+    root = Path(__file__).resolve().parents[2]
+    services = yaml.safe_load((root / "compose.yaml").read_text("utf-8"))["services"]
+    example = (root / "deploy/compose.env.example").read_text("utf-8")
+    names = ("DETECTION_BACKEND", "INFERENCE_THREADS", "OPENCV_THREADS", "FAST_FACE_SIDE", "CPU_OUTPUT_THREAD")
+    shared = services["api"]["environment"]
+    for worker in ("file-worker", "stream-worker"):
+        environment = services[worker]["environment"]
+        for name in names:
+            default = Settings.model_fields[name.lower()].default
+            default = str(default).lower() if isinstance(default, bool) else str(default)
+            assert environment[name] == f"${{{name}:-{default}}}", (worker, name)
+            assert re.search(rf"(?m)^(?:# )?{name}=", example), name
+        assert {key: value for key, value in environment.items() if key not in names} \
+            == {key: value for key, value in shared.items() if key != "DETECTION_BACKEND"}
+    # compose.gpu.yaml shares the env file: services without a GPU must not receive quality_yolo/lite.
+    for name in ("api", "reconciler", "notifier"):
+        assert services[name]["environment"]["DETECTION_BACKEND"] == "quality"
+        assert services[name]["environment"]["INFERENCE_DEVICE"] == "cpu"

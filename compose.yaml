@@ -11,7 +11,7 @@ x-app: &app
   init: true
   restart: unless-stopped
   stop_grace_period: 60s
-  environment:
+  environment: &app-env
     DEBUG: "${DEBUG:-false}"
     STREAM_OUTPUT_PACING: "${STREAM_OUTPUT_PACING:-true}"
     STREAM_E0_DIAGNOSTICS: "${STREAM_E0_DIAGNOSTICS:-true}"
@@ -30,6 +30,15 @@ x-app: &app
     VISION_SHIELD_NOTIFICATION_AMQP_URL: ${VISION_SHIELD_NOTIFICATION_AMQP_URL:-}
     NOTIFICATION_LIMIT: ${NOTIFICATION_LIMIT:-1000}
     MEDIA_DISK_HIGH_WATERMARK: ${MEDIA_DISK_HIGH_WATERMARK:-0.95}
+
+# Only workers run detection; the other services keep quality, so a CUDA-only backend in a shared env file cannot break them.
+x-worker-env: &worker-env
+  <<: *app-env
+  DETECTION_BACKEND: ${DETECTION_BACKEND:-quality}
+  INFERENCE_THREADS: ${INFERENCE_THREADS:-4}
+  OPENCV_THREADS: ${OPENCV_THREADS:-2}
+  FAST_FACE_SIDE: ${FAST_FACE_SIDE:-960}
+  CPU_OUTPUT_THREAD: "${CPU_OUTPUT_THREAD:-false}"
 
 x-media: &media
   type: bind
@@ -100,6 +109,7 @@ services:
   file-worker:
     <<: *app
     command: [python, -m, vision_shield.jobs.worker, files]
+    environment: *worker-env
     volumes:
       - *media
       - *models
@@ -107,6 +117,7 @@ services:
   stream-worker:
     <<: *app
     command: [python, -m, vision_shield.jobs.worker, streams]
+    environment: *worker-env
     volumes:
       - *media
       - *models
