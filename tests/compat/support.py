@@ -165,6 +165,9 @@ class Docker:
     """经 Docker Engine Unix 套接字按 compose 标签控制服务容器，不依赖 docker 命令。"""
 
     def __init__(self, socket_path, project):
+        # The harness kills and restarts services: never point it at anything but a test compose project.
+        if 'test' not in project.split('-'):
+            raise ValueError(f'compose 项目名必须是测试环境（含 -test），拒绝控制 {project!r}')
         self.project = project
         self.client = httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=socket_path),
                                         base_url='http://docker', timeout=180)

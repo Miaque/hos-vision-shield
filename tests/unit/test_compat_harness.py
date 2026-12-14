@@ -191,3 +191,13 @@ async def test_tcp_proxy_pass_stall_and_drop():
     finally:
         await proxy.close()
         upstream.close()
+
+
+def test_docker_control_refuses_non_test_projects():
+    import pytest
+    from tests.compat import support
+    with pytest.raises(ValueError):
+        support.Docker('/var/run/docker.sock', 'vision-shield')
+    with pytest.raises(ValueError):
+        support.Docker('/var/run/docker.sock', 'vision-shield-prod')
+    assert support.Docker('/var/run/docker.sock', 'vision-shield-test').project == 'vision-shield-test'
