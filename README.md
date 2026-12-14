@@ -22,7 +22,7 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 GPU Compose 选用 `DETECTION_BACKEND=quality_yolo`，用轻量 YOLO 人脸候选替换 EgoBlur 人脸，保留 EgoBlur 车牌、YuNet/HyperLPR、现有确认和跟踪规则。本机可在 CUDA 环境显式选择该后端。新权重随版本包交付，来源、哈希、GPL-3.0 许可与导出方法见[模型说明](src/vision_shield/detection/assets/README.md)。原 `quality` 和 CPU 默认值保留；该后端的目标服务器吞吐须单独实测，不能由本地片段速度推定双路达标。
 
-`quality_yolo`在计算能力主版本至少8的GPU上使用FP16车牌模型参数和自动混合精度；固定形状的Gen1骨干通过CUDA Graph重放，最多缓存两种形状，其他形状使用原骨干路径。保留原动态检测头、FP32归一化、FP32输出坐标/分数及最多1000个ROI候选，撤回服务器实测没有收益的512候选裁减；较旧GPU及其他后端保持原路径。ONNX精度设置不变。精度变化可能改变临界分数及框，效果和吞吐均须在目标服务器验证，见[时序优化记录](specs/002-compose-cpu-gpu/temporal-optimization.md)。
+`quality_yolo`在计算能力主版本至少8的GPU上使用FP16车牌模型参数和自动混合精度；固定形状的Gen1骨干通过CUDA Graph重放：加载时预先录制局部复核会出现的19种补边尺寸（共用一个显存池），整帧尺寸另外最多缓存两种，其他形状使用原骨干路径；预录会增加启动耗时和显存，对照方法见[默认后端回归方案](specs/008-lite-backend/default-backend-regression.md)。保留原动态检测头、FP32归一化、FP32输出坐标/分数及最多1000个ROI候选，撤回服务器实测没有收益的512候选裁减；较旧GPU及其他后端保持原路径。ONNX精度设置不变。精度变化可能改变临界分数及框，效果和吞吐均须在目标服务器验证，见[时序优化记录](specs/002-compose-cpu-gpu/temporal-optimization.md)。
 
 CUDA补充车牌检测恢复原有视图逐张推理，撤回服务器实测没有收益的视图合批。保留全部检测区域、letterbox、阈值、跨模型确认与逐帧跟踪；NVDEC、GPU预处理/推理/遮罩和NVENC路径保持。完整4K双路两次基线验收含初始化约13.0–13.6 FPS，尚未达到每路15 FPS。
 

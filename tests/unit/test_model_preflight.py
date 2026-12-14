@@ -67,7 +67,8 @@ def test_lite_checks_only_packaged_face_and_hyperlpr(model_config, monkeypatch, 
         Path(model_config[key]).unlink()
     models = preflight.verify_models(model_config)
     assert {m["file"] for m in models} == {"yolov8n_face.onnx", "hyperlpr_plate.onnx"}
-    # The optional EgoBlur plate fallback for large frames must then be verified as well.
+    # Any non-zero value loads EgoBlur plates (the default 1 runs them on full frames of every size, not only on
+    # large ones), so the weight must then be verified as well.
     model_config["lite_gen1_min_side"] = 1921
     with pytest.raises(preflight.PreflightError, match="license_plate.jit"):
         preflight.verify_models(model_config)

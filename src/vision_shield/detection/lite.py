@@ -119,6 +119,7 @@ def _fp16(model):
 class Detector:
     plate_proposals = None
     detect_faces = None
+    local_kwarg = True  # FrameRedactor passes detect_regions(local=True) with every recheck crop
     # GPU inference only waits on the CPU; extra torch/OpenCV workers just spin (Gen1 on: 2.6 -> 1.0 cores, same speed).
     cpu_threads = 1
 
@@ -237,21 +238,23 @@ class Detector:
         self._recent_plates.clear()
 
     def detect(self, rgb):
+        self.forget_scene()  # a lone picture (image jobs, preflight): plates of other pictures vouch for nothing
         return [detection.box for detection in self.detect_regions(rgb)]
 
-    def detect_regions(self, rgb, *, kind=None, full_frame=False):
-        local = not isinstance(rgb, torch.Tensor)
+    def detect_regions(self, rgb, *, kind=None, full_frame=False, local=False):
+        """`local=True`: `rgb` is a crop around a track (FrameRedactor's rechecks pass it). Anything else is a full
+        frame, as a CUDA tensor or as NumPy (software decode, detect()): the array type decides nothing."""
+        local = local and not full_frame
         pixels = upload(rgb, self.device, timing=self)
         height, width = pixels.shape[:2]
         place = _placement(width, height)
         found = []
         if kind != "plate":
-            small = local and not full_frame
-            faces = [d for d in self._faces(pixels, small=small)
+            faces = [d for d in self._faces(pixels, small=local)
                      if d.score >= self.face_accept and self._face_plausible(d.box, d.score, place)]
-            if self.face_recheck and not small and max(height, width) > self.face_side:
+            if self.face_recheck and not local and max(height, width) > self.face_side:
                 faces = self._faces_rechecked(pixels, faces)
-            if (small and kind == "face" and self.face_retry_side
+            if (local and kind == "face" and self.face_retry_side
                     and not any(d.box[0] <= width / 2 <= d.box[2] and d.box[1] <= height / 2 <= d.box[3] for d in faces)):
                 faces += [d for d in self._faces(pixels, small=True, side=self.face_retry_side)
                           if d.score >= self.face_accept and self._face_plausible(d.box, d.score, place)

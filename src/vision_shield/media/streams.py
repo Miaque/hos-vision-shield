@@ -192,10 +192,12 @@ class StreamBuffer:
             self.audio_size += packet.size
             self.condition.notify()
 
-    def take(self, timeout=None):
+    def take(self, timeout=None, check=None):
         deadline = None if timeout is None else time.monotonic() + timeout
         with self.condition:
             while not self.frames and not self.eof and not self.error and not self.stop.is_set():
+                if check:
+                    check()  # an output-thread failure must surface even when no further input arrives
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
                     return INPUT_WAIT_TIMEOUT
@@ -613,9 +615,11 @@ def process_stream(source: str, target: str, detector: "Detector", config: dict,
                 phase = 'input_wait'
                 try:
                     with trace.span('op:input-wait') if trace else nullcontext():
-                        sample = buffer.take(timeout=delay.wait_seconds() if delay else None)
-                except Exception:
-                    if delay:
+                        sample = buffer.take(timeout=delay.wait_seconds() if delay else None,
+                                             check=output_worker.raise_error if output_worker else None)
+                except Exception as error:
+                    # Pending lookahead frames cannot be written by an output thread that already failed.
+                    if delay and not (output_worker and error is output_worker.error):
                         release(lambda: delay.flush(reason='input-error'), 'lookahead-flush')
                     raise
                 if sample is INPUT_WAIT_TIMEOUT:

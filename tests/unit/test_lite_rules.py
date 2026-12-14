@@ -158,7 +158,9 @@ def _joint_detector(d, monkeypatch, memory=()):
     """fake_hyperlpr detector made ready for joint detections (kind=None): no faces, no EgoBlur."""
     from collections import deque
 
-    monkeypatch.setattr(lite, "upload", lambda rgb, device, timing=None: rgb)
+    import torch
+
+    monkeypatch.setattr(lite, "upload", lambda rgb, device, timing=None: torch.as_tensor(rgb))
     vars(d).update(gen1=None, device=None, plate_accept=lite.PLATE_ACCEPT, plate_confirm=True, gen1_confirm=0.1,
                    gen1_zoom=True, box_padding=0.15, plate_pad_y=0.15, plate_pad_min_px=3, face_accept=0.3,
                    face_side=960, face_pad=0.25, face_recheck=0, face_retry_side=0,
@@ -187,10 +189,12 @@ def test_full_frame_hyperlpr_boxes_need_a_second_opinion(fake_hyperlpr, monkeypa
     assert sorted(d._recent_plates[-1]) == sorted([plate.box, known.box])  # what the next calls will remember
     remembered = [list(call) for call in d._recent_plates]
     # Local rechecks only extend existing tracks (and are zoomed views already): no second opinion, no memory update.
-    assert _centres(d.detect_regions(pixels.numpy(), kind="plate")) == [120, 320, 520]
+    assert _centres(d.detect_regions(pixels.numpy(), kind="plate", local=True)) == [120, 320, 520]
     assert len(calls) == 1
     # Lookahead discovery on an older full frame (kind="plate"): the rule applies, the memory is read but not written.
     assert _centres(d.detect_regions(pixels, kind="plate")) == [320, 520]
+    # A NumPy full frame (software decode) is a full frame too: the wall is dropped, whatever the array type.
+    assert _centres(d.detect_regions(pixels.numpy(), kind="plate")) == [320, 520]
     assert [list(call) for call in d._recent_plates] == remembered
     # Off switch: every plate-shaped box is kept as before.
     d.plate_confirm = False
@@ -359,23 +363,110 @@ def test_face_recheck_retries_at_320_when_160_misses_the_tracked_face(monkeypatc
         return [front] if side is None else [front, hidden]   # only the 320 view sees the hidden face
 
     d._faces = faces
-    crop = np.zeros((120, 120, 3), np.uint8)                   # rechecks pass CPU crops
-    found = d.detect_regions(crop, kind="face")
+    crop = np.zeros((120, 120, 3), np.uint8)                   # rechecks pass CPU crops and say local=True
+    found = d.detect_regions(crop, kind="face", local=True)
     assert d.face_calls == [None, lite.LOCAL_FACE_RETRY_SIDE]
     assert len(found) == 2                                     # the front face is not added twice
     # A 160 view that already covers the centre needs no retry; neither do full frames or the off switch.
     d.face_calls.clear()
     d._faces = lambda pixels, *, small, side=None: d.face_calls.append(side) or [hidden]
-    d.detect_regions(crop, kind="face")
+    d.detect_regions(crop, kind="face", local=True)
     assert d.face_calls == [None]
-    d.face_calls.clear()
     d._faces = faces
-    d.detect_regions(torch.zeros((120, 120, 3), dtype=torch.uint8), kind="face")  # a full frame (GPU tensor)
-    assert d.face_calls == [None]
+    for full_frame in (torch.zeros((120, 120, 3), dtype=torch.uint8), crop):  # CUDA tensor or NumPy alike
+        d.face_calls.clear()
+        d.detect_regions(full_frame, kind="face")
+        assert d.face_calls == [None]
     d.face_calls.clear()
     d.face_retry_side = 0
-    assert len(d.detect_regions(crop, kind="face")) == 1
+    assert len(d.detect_regions(crop, kind="face", local=True)) == 1
     assert d.face_calls == [None]
+
+
+@pytest.fixture
+def strategy(fake_hyperlpr, monkeypatch):
+    """The real detect_regions with CPU stand-ins for the sessions and EgoBlur; `calls` lists every model view in order:
+    ("face", height, width), ("batchN", N) for HyperLPR, ("gen1", frame shape) and ("zoom", boxes) before its batch."""
+    from collections import deque
+    from types import SimpleNamespace
+
+    import torch
+
+    d, calls, _ = fake_hyperlpr
+    hyperlpr, upload, zoom = lite.run, lite.upload, d._zoom_confirmed
+
+    def run(session, tensor, stream, *, timing=None, stage=""):
+        if session[0] != "face":
+            return hyperlpr(session, tensor, stream, timing=timing, stage=stage)
+        calls.append(session)
+        return [np.zeros((1, 20, 4), np.float32)]  # no faces
+
+    class Gen1:
+        max_side = 1920
+
+        def candidates(self, pixels, kind=None):
+            calls.append(("gen1", tuple(pixels.shape)))
+            return []
+
+    monkeypatch.setattr(lite, "run", run)
+    # NumPy takes the real upload (onto the CPU here); a CPU tensor stands for a decoded CUDA frame.
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: SimpleNamespace(synchronize=lambda: None))
+    monkeypatch.setattr(lite, "upload", lambda rgb, device, timing=None: rgb if isinstance(rgb, torch.Tensor)
+                        else upload(rgb, torch.device("cpu"), timing=timing))
+    vars(d).update(device=None, gen1=Gen1(), gen1_min_side=1, gen1_confirm=0.1, gen1_zoom=True,
+                   gen1_weak_max_px=lite.GEN1_WEAK_MAX_PX, plate_accept=lite.PLATE_ACCEPT, plate_confirm=True,
+                   box_padding=0.15, plate_pad_y=0.15, plate_pad_min_px=3, face_accept=0.3, face_propose=0.25,
+                   face_side=960, face_pad=0.25, face_recheck=lite.FACE_RECHECK,
+                   face_retry_side=lite.LOCAL_FACE_RETRY_SIDE, _recent_plates=deque(maxlen=lite.MEMORY_CALLS))
+    d._face_session = lambda height, width: ("face", height, width)
+    d._zoom_confirmed = lambda pixels, boxes, place: calls.append(("zoom", len(boxes))) or zoom(pixels, boxes, place)
+    return d, calls
+
+
+PLATE = (300, 300, 340, 312)
+# 640x480 as a full frame: faces at the native 640 side, HyperLPR on the whole view + 6 native tiles, EgoBlur, and a
+# zoomed second opinion for the three views' boxes of the one plate (nothing else vouches for it).
+FULL_FRAME = [("face", 480, 640), ("batch8", 8), ("gen1", (480, 640, 3)), ("zoom", 3), ("batch8", 8)]
+
+
+def test_numpy_and_tensor_full_frames_take_the_same_full_frame_strategy(strategy):
+    d, calls = strategy
+    pixels = frame(640, 480, [PLATE])
+    results = []
+    for full_frame in (pixels, pixels.numpy()):  # hardware decode hands over CUDA tensors, software decode NumPy
+        calls.clear()
+        d.forget_scene()
+        found = d.detect_regions(full_frame)
+        assert calls == FULL_FRAME
+        assert len(d._recent_plates) == 1 and len(d._recent_plates[0]) == 3  # confirmed and remembered
+        results.append(found)
+    assert results[0] == results[1] and {r.kind for r in results[0]} == {"plate"}
+    # Plain detect() (image jobs): a full frame as well, and a lone picture, so it starts without plate memory.
+    calls.clear()
+    assert d.detect(pixels.numpy()) == [r.box for r in results[0]]
+    assert calls == FULL_FRAME and len(d._recent_plates) == 1
+
+
+def test_only_frame_redactor_rechecks_take_the_local_strategy(strategy):
+    from vision_shield.redaction import FrameRedactor
+
+    d, calls = strategy
+    pixels = frame(640, 480, [PLATE]).numpy()  # software decode: FrameRedactor only ever sees NumPy
+    redactor = FrameRedactor(d)
+    boxes = redactor.regions(pixels, 0.0)
+    assert calls == FULL_FRAME
+    assert len(boxes) == 1 and boxes[0][0] < PLATE[0] and boxes[0][2] > PLATE[2]
+    remembered = [list(call) for call in d._recent_plates]
+    # The recheck crop (120x120 around the track, resized to 320): one HyperLPR view, no EgoBlur, no second opinion.
+    calls.clear()
+    confirmed = redactor._recheck(pixels, boxes[0], "plate")
+    assert calls == [("batch1", 1)]
+    assert confirmed is not None and confirmed[0] < PLATE[0] and confirmed[2] > PLATE[2]
+    # A face recheck: the 160 local side, then the 320 retry because nothing was found at the crop centre.
+    calls.clear()
+    assert redactor._recheck(pixels, (300.0, 290.0, 340.0, 330.0), "face") is None
+    assert calls == [("face", 160, 160), ("face", 320, 320)]
+    assert [list(call) for call in d._recent_plates] == remembered  # rechecks never write the plate memory
 
 
 def test_face_hold_keeps_an_unconfirmed_face_longer_and_plates_unchanged(monkeypatch):

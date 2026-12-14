@@ -219,11 +219,13 @@ class FrameRedactor:
         self.gray = gray
         return boxes + retained
 
-    def _detections(self, pixels, kind=None, *, face_only=False):
+    def _detections(self, pixels, kind=None, *, face_only=False, local=False):
         started = time.monotonic() if self.debug else None
         regions = self.detector.detect_faces if face_only else getattr(self.detector, "detect_regions", None)
         if regions:
-            detections = regions(pixels, kind=kind) if kind else regions(pixels)
+            # lite: a recheck view is a crop, not a full frame; both can be NumPy, so it is said, not guessed.
+            options = {"local": True} if local and getattr(self.detector, "local_kwarg", False) else {}
+            detections = regions(pixels, kind=kind, **options) if kind else regions(pixels, **options)
         else:
             detections = [Detection("", box, 1) for box in self.detector.detect(pixels)]
         for detection in detections:
@@ -429,7 +431,7 @@ class FrameRedactor:
         xs, ys = (right - left) / view.shape[1], (bottom - top) / view.shape[0]
         with source_view(pixels if gray is None else gray, left=left, top=top, x_scale=xs, y_scale=ys):
             candidates = [(left + a * xs, top + b * ys, left + c * xs, top + d * ys)
-                          for detection in self._detections(view, kind) if detection.kind == kind
+                          for detection in self._detections(view, kind, local=True) if detection.kind == kind
                           for a, b, c, d in [detection.box]]
         candidates = [candidate for candidate in candidates if self._overlap(box, candidate) >= 0.2]
         return max(candidates, key=lambda candidate: self._overlap(box, candidate)) if candidates else None
