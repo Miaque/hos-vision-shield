@@ -39,9 +39,10 @@ class Settings(BaseSettings):
     lite_face_side: Annotated[int, Field(ge=160, le=1920)] = 960
     lite_plate_tile: Annotated[int, Field(ge=0, le=3840)] = 960
     lite_fp16: bool = True
-    # lite 车牌接受阈值（HyperLPR 解码只保留 > 0.25）；画面长边 ≥ 该值时额外跑 EgoBlur 车牌（0 = 不加载 EgoBlur）。
+    # lite 车牌接受阈值（HyperLPR 解码只保留 > 0.25）。
     lite_plate_accept: Annotated[float, Field(ge=0.25, le=1, allow_inf_nan=False)] = 0.25
-    # 默认 1：所有画面都加跑 EgoBlur 车牌（均衡版）；0 = 极速版，只用 YOLO + HyperLPR。
+    # 整帧检测时，画面长边 ≥ 该值就加跑 EgoBlur 车牌（局部复查不跑）。默认 1：任何尺寸的画面都跑，不是只在大画面兜底
+    # （均衡版）；调大才变成只在大画面跑；0 = 不加载 EgoBlur（极速版，只用 YOLO + HyperLPR）。
     lite_gen1_min_side: Annotated[int, Field(ge=0, le=7680)] = 1
     # EgoBlur 车牌输入最长边（lite 专用）；1920 让 4K 远处小车牌仍可见。
     lite_gen1_side: Annotated[int, Field(ge=320, le=1920)] = 1920
