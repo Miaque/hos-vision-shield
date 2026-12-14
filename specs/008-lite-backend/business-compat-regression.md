@@ -109,7 +109,7 @@ cd "$DEPLOY_DIR" && bash scripts/deploy-server.sh --env test "$LITE_BRANCH"
 run_round lite "$LITE_BRANCH"
 
 # 3. 对照
-harness compare /work/main.json /work/lite.json --out /work/report.md
+harness compare /work/main.json /work/lite.json --control /work/main2.json --out /work/report.md   # --control 可省略，见 5.1
 ```
 
 说明：
@@ -119,6 +119,14 @@ harness compare /work/main.json /work/lite.json --out /work/report.md
 - 容器内预检（DEP-01）会在 file-worker 和 stream-worker 各额外加载一次模型，运行前确认 3 号卡有余量。如需跳过，加 `--no-preflight-exec`，但此时运行时证明只剩容器环境变量这一项。
 - 故障类用例会停启或强杀本项目的容器。每个用例结束后，工具会把所有服务拉起并等待 `/health/ready`。如果中途中断，执行 `docker-compose --env-file .env.compose.test -p vision-shield-test -f compose.yaml -f compose.gpu.yaml -f compose.test.yaml up -d --no-build` 恢复。
 - 结果 JSON 已脱敏：URL 凭据、IPv4、API 地址、本机地址、回放源地址、AMQP 和 Redis 地址都替换成占位符，环境变量里的口令类只保留短摘要。
+
+### 5.1 2026-12-14 实跑时补充的注意事项
+
+- **main 对照轮**：同一 main 部署再跑一轮（例如 `run_round main2 main`），比较时加 `--control /work/main2.json`。以下字段 main 自己两次运行就会不同，不加对照轮会被误报为不一致：并发派发先后（`dispatch_s`）、排队任务被取消前是否已派发（`dispatch_pending`，reconciler 每 5 秒扫描一次）、流统计里值为 0 时不输出的音频计数、源不可达的重试间隔观测值、慢请求 408 的 `error` 字段。两轮还没覆盖到的波动，按 `compat-results/README.md` 的方法对照代码复核。
+- **测试环境 file-worker 硬解**：main 的 `compose.test.yaml` 只给 file-worker 映射一张卡，580 驱动下容器内 NVDEC 失败，所有视频任务都 `processing_failed`。比较 main 时，先给 file-worker 叠一份和 stream-worker 相同的整卡映射覆盖文件（`devices: !override` 加 `count: all`，再加 `CUDA_VISIBLE_DEVICES: ${GPU_DEVICE_ID}`），用 `up -d --no-deps file-worker` 重建；两个版本都叠同一份。本分支的 `compose.test.yaml` 已经包含这项修改。
+- **端口**：共享服务器上默认的 18080 / 18554 可能已被占用，先用 `ss -ltn` 查，再用 `--media-port` / `--proxy-port` 换成空闲端口（这次用 38080 / 38554）。
+- `--label` 只能含字母、数字、下划线（例如 `branch_qy`，不能写 `branch-qy`）。
+- 部署脚本会重建 worker。要在同一分支上先测默认后端、再测 lite：部署时在命令前加 `DETECTION_BACKEND=quality_yolo`，shell 变量优先于 env 文件；测完再不带这个变量执行一次 `up -d --no-deps file-worker stream-worker`，切回 env 文件里的 lite。`restart` 不会重读配置，必须用 `up -d` 重建容器。
 
 ## 6. 报告结构
 
