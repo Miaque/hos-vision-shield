@@ -225,7 +225,7 @@ PYTHONPATH=src <主检出>/.venv/Scripts/python.exe -m pytest tests/unit/<文件
 
 环境：测试服务器 RTX 5090，驱动 580.173.02，测量卡 3 号（`GPU_DEVICE_ID` 写的是这张卡的 UUID；7 号卡当天被别的任务占满）。镜像 `vision-shield-test:cu130`。main 提交 `d023531`，分支提交 `a9ac75a`（`fix/pr2-business-compat`，含本方案全部修复）。`DEBUG=false`。两个版本用同一张卡、同一批视频（`rfm-01/02/03` 为 640×480 / 960×268，4K 样例为 3840×1080、297 帧）、同一个脚本文件，脚本里显式指定 `quality_yolo`。卡上同时有其他用户的常驻进程（约 12 GB，全程不变），会让帧率有波动，显存读数已按 `baseline` 扣除。
 
-**环境偏差（两个版本相同）**：测试环境的 file-worker 是单卡映射，580 驱动下容器内 NVDEC 硬解失败（`InvalidDataError`）。main 的测试环境因此跑不了任何离线视频，这是 main 本身就有的问题。本分支的 `compose.test.yaml` 已经给 file-worker 换成和 stream-worker 一样的整卡映射加 `CUDA_VISIBLE_DEVICES`。这次两个版本都额外叠加了一份内容相同的 compose 覆盖文件（只改 file-worker 的设备映射），main 因此也能硬解；对本分支它不改变任何东西。
+**环境偏差（两个版本相同）**：测试环境的 file-worker 是单卡映射，580 驱动下容器内 NVDEC 硬解失败（`InvalidDataError`）。测试环境因此跑不了任何离线视频。`compose.test.yaml` 在 main 和本分支里完全相同，两边都有这个问题，这是测试环境原有的问题。这次两个版本都额外叠加了一份内容相同的 compose 覆盖文件（只把 file-worker 改成和 stream-worker 一样的整卡映射加 `CUDA_VISIBLE_DEVICES`），两边都能硬解。
 
 遮挡框（`diff` 的 `verdict` / 不同帧数 / `changed_pixels`，4 个视频合计 5175 帧）：
 
