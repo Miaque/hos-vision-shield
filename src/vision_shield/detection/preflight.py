@@ -19,9 +19,12 @@ def verify_models(config: dict) -> list[dict]:
     """按后端选择既有清单，逐个流式校验权重哈希和可读权限。"""
     backend = config["detection_backend"]
     selected = []
-    if backend in {"quality", "quality_yolo", "cpu"}:
+    if backend in {"quality", "quality_yolo", "fast", "cpu"}:
         selected += [("YuNet人脸", Path(config["face_model_path"]), "cpu-manifest.json", "yunet_face.onnx"),
                      ("HyperLPR车牌", Path(config["plate_model_path"]), "cpu-manifest.json", "hyperlpr_plate.onnx")]
+    if backend == "fast":
+        from vision_shield.detection.yolo import MODEL_PATH
+        selected += [("YOLO人脸", MODEL_PATH, "manifest.json", MODEL_PATH.name)]
     if backend == "quality_yolo":
         from vision_shield.detection.yolo import MODEL_PATH
         selected += [("YOLO人脸", MODEL_PATH, "manifest.json", MODEL_PATH.name),
@@ -84,7 +87,7 @@ def run_inference(config: dict, detector=None) -> dict:
     primary = getattr(detector, "primary", detector)
     model_devices = sorted({tensor.device.type for model in getattr(primary, "models", []) if model is not None
                             for tensor in (*model.parameters(), *model.buffers())})
-    if config["detection_backend"] != "cpu" and model_devices != [device]:
+    if config["detection_backend"] not in {"cpu", "fast"} and model_devices != [device]:
         raise PreflightError("模型预检失败：模型与请求设备不一致")
     boxes = torch.tensor([[0., 0., 2., 2.], [0., 0., 1., 1.]], device=device)
     scores = torch.tensor([0.9, 0.8], device=device)
