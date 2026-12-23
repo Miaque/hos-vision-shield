@@ -27,6 +27,8 @@ dependencies = [
 
 [project.optional-dependencies]
 cuda = ["onnx>=1.17,<2", "onnxruntime-gpu==1.20.2"]
+# CPU fast backend (YOLOv8n face via ONNX Runtime CPU). Mutually exclusive with cuda: both ship the onnxruntime module.
+fast = ["onnxruntime==1.20.1"]
 
 [dependency-groups]
 dev = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "pyyaml>=6,<7"]
@@ -35,6 +37,9 @@ dev = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "pyyaml>=6,<7"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 markers = ["integration: requires real external services or model weights"]
+
+[tool.uv]
+conflicts = [[{ extra = "cuda" }, { extra = "fast" }]]
 
 [tool.uv.sources]
 torch = [

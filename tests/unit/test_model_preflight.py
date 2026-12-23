@@ -50,6 +50,29 @@ def test_yolo_quality_checks_packaged_face_and_retained_plate(model_config, monk
         preflight.verify_models(model_config)
 
 
+def test_lite_checks_only_packaged_face_and_hyperlpr(model_config, monkeypatch, tmp_path):
+    from pathlib import Path
+    from vision_shield.detection import yolo
+
+    model_config["detection_backend"] = "lite"
+    model_config["lite_gen1_min_side"] = 0  # the fastest preset: no EgoBlur at all
+    path = tmp_path / "packaged" / "yolov8n_face.onnx"
+    path.parent.mkdir()
+    path.write_bytes(b"face")
+    (path.parent / "manifest.json").write_text(json.dumps({"models": [
+        dict(path=path.name, sha256=hashlib.sha256(b"face").hexdigest())]}), encoding="utf-8")
+    monkeypatch.setattr(yolo, "MODEL_PATH", path)
+    # Neither EgoBlur nor YuNet is loaded by lite, so their absence must not fail the preflight.
+    for key in ("egoblur_face_model_path", "egoblur_plate_model_path", "face_model_path"):
+        Path(model_config[key]).unlink()
+    models = preflight.verify_models(model_config)
+    assert {m["file"] for m in models} == {"yolov8n_face.onnx", "hyperlpr_plate.onnx"}
+    # The optional EgoBlur plate fallback for large frames must then be verified as well.
+    model_config["lite_gen1_min_side"] = 1921
+    with pytest.raises(preflight.PreflightError, match="license_plate.jit"):
+        preflight.verify_models(model_config)
+
+
 @pytest.mark.parametrize("fault", ["missing", "corrupt", "unreadable", "manifest"])
 def test_bad_model_never_reaches_loading(model_config, monkeypatch, fault):
     from pathlib import Path

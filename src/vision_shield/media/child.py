@@ -17,8 +17,15 @@ from vision_shield.media.attempts import failure_details, model_runtime_failure
 RETRYABLE_STREAM_ERRORS = (OSError, BufferError, FFmpegError)
 
 
+_emit_lock = threading.Lock()
+
+
 def emit(event):
-    print(json.dumps(event), flush=True)
+    # Output threads emit too; one locked write per event keeps every JSON line intact.
+    line = json.dumps(event) + "\n"
+    with _emit_lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def process(payload, stop, detector=None, *, on_initialized=None):

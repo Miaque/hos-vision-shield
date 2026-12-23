@@ -1,7 +1,9 @@
 """Finite media processing: preserve source clocks and compressed AAC payloads."""
 
 from fractions import Fraction
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from queue import Full, Queue
+import threading
 import time
 from pathlib import Path
 from collections.abc import Callable
@@ -16,6 +18,78 @@ from vision_shield.detection.timing import snapshot
 from vision_shield.media.plate_lookahead import PlateLookahead
 if TYPE_CHECKING:
     from vision_shield.detection import Detector
+
+
+class OutputWorker:
+    """Runs every output-container operation for one connection on a single thread, in submission order.
+
+    The queue holds one frame: the main thread detects frame N+1 while this thread encodes and muxes
+    frame N, and blocks (backpressure, no dropping) when encoding falls behind.
+    """
+
+    def __init__(self, name="media-output", depth=1, init=None):
+        self.queue = Queue(maxsize=depth)
+        self.error, self.phase, self.abort = None, "video_encode", False
+        self.init = init
+        self.thread = threading.Thread(target=self._run, daemon=True, name=name)
+        self.thread.start()
+
+    def _run(self):
+        if self.init is not None:
+            try:
+                self.init()  # e.g. make the CUDA context current for NVENC on this thread
+            except BaseException as error:
+                self.error = error
+        while True:
+            item = self.queue.get()
+            if item is None:
+                return
+            handle, sample = item
+            if self.error is not None or self.abort:
+                continue  # keep draining so submit() never blocks after a failure
+            try:
+                handle(sample)
+            except BaseException as error:  # surfaced on the main thread by raise_error()
+                self.error = error
+
+    def raise_error(self):
+        if self.error is not None:
+            raise self.error
+
+    def submit(self, handle, sample):
+        self.raise_error()
+        while True:
+            if not self.thread.is_alive():
+                # A frame submitted after close() would never be written; fail loudly instead of blocking forever.
+                raise RuntimeError(f"{self.thread.name} is closed")
+            try:
+                self.queue.put((handle, sample), timeout=0.2)
+                return
+            except Full:
+                self.raise_error()
+
+    def close(self, abort=False):
+        if not self.thread.is_alive():
+            return
+        self.abort = self.abort or abort
+        self.queue.put(None)
+        self.thread.join()
+
+
+@contextmanager
+def abort_on_error(worker):
+    """Exits before the output container: stop the output thread before the container is closed.
+
+    Frames already handed over before a main-thread failure are still written (at most `depth` frames),
+    matching the serial path where they were published before the failing frame was reached. After the
+    output thread itself failed, the remaining queue is skipped.
+    """
+    try:
+        yield
+    except BaseException:
+        if worker:
+            worker.close()
+        raise
 
 
 def check_dimensions(width: int, height: int, config: dict) -> None:
@@ -51,7 +125,7 @@ def masked_frame(frame: av.VideoFrame, detector: "Detector | FrameRedactor", ori
     return output
 
 
-def add_video(writer, frame, source, live=False, *, device="cpu", max_bitrate=None):
+def add_video(writer, frame, source, live=False, *, device="cpu", max_bitrate=None, preset="slow"):
     encoder = "h264_nvenc" if device == "cuda" else "libx264"
     hardware = getattr(getattr(frame, "format", None), "name", None) == "cuda"
     options = {}
@@ -79,7 +153,7 @@ def add_video(writer, frame, source, live=False, *, device="cpu", max_bitrate=No
             video.options["delay"] = "0"  # Release processed pictures even when the next live input stalls.
     else:
         video.options = ({"preset": "ultrafast", "tune": "zerolatency", "bf": "0"} if live
-                         else {"preset": "slow", "crf": "23"})
+                         else {"preset": preset, "crf": "23"})
     if live:
         if max_bitrate is not None:
             video.options.update(maxrate=str(max_bitrate), bufsize=str(max_bitrate))
@@ -119,14 +193,36 @@ def process_video(source: str | Path, target: str | Path, detector: "Detector", 
             input_video = check_streams(reader, config)
         writer = stack.enter_context(av.open(target, "w", format="mp4"))
         audio = writer.add_stream_from_template(reader.streams.audio[0]) if reader.streams.audio else None
-        video, pending_audio, pending_bytes, previous = None, [], 0, None
+        video, pending_audio, pending_bytes, previous, first = None, [], 0, None, None
         delay = PlateLookahead(redactor) if frames and redactor.tracking == 'flow' else None
+        # CPU only: one output thread owns every writer operation (audio and video), in source order.
+        worker = None
+        if config.get("cpu_output_thread", False) and not frames:
+            worker = OutputWorker("file-output")
+            stack.enter_context(abort_on_error(worker))
+
+        def run(handle, value):
+            if worker:
+                worker.submit(handle, value)
+            else:
+                handle(value)
+
+        def write_audio(packet):
+            nonlocal pending_bytes
+            if video is None:
+                pending_audio.append(packet)
+                pending_bytes += packet.size
+                if pending_bytes > config["audio_buffer_bytes"]:
+                    raise ValueError("Video starts after excessive audio prefix")
+            else:
+                writer.mux(packet)
 
         def write_output(output):
             nonlocal video, count, encode_seconds
             stage = time.monotonic() if debug else None
             if video is None:
-                video = add_video(writer, output, input_video, device=config.get("inference_device", "cpu"))
+                video = add_video(writer, output, input_video, device=config.get("inference_device", "cpu"),
+                                  preset=config.get("file_encoder_preset") or "slow")
                 for audio_packet in pending_audio:
                     writer.mux(audio_packet)
                 pending_audio.clear()
@@ -150,13 +246,7 @@ def process_video(source: str | Path, target: str | Path, detector: "Detector", 
                 raise InterruptedError("Processing cancelled")
             if packet.stream.type == "audio" and packet.dts is not None:
                 packet.stream = audio
-                if video is None:
-                    pending_audio.append(packet)
-                    pending_bytes += packet.size
-                    if pending_bytes > config["audio_buffer_bytes"]:
-                        raise ValueError("Video starts after excessive audio prefix")
-                else:
-                    writer.mux(packet)
+                run(write_audio, packet)
             elif packet.stream.type == "video":
                 for frame in packet.decode():
                     check_dimensions(frame.width, frame.height, config)
@@ -174,7 +264,10 @@ def process_video(source: str | Path, target: str | Path, detector: "Detector", 
                     if debug:
                         frame_seconds += time.monotonic() - stage
                     for output in outputs:
-                        write_output(output)
+                        run(write_output, output)
+        if worker:
+            worker.close()
+            worker.raise_error()
         if delay:
             if stop.is_set():
                 raise InterruptedError("Processing cancelled")
