@@ -5,7 +5,7 @@ description: "媒体人脸与车牌脱敏的可执行任务清单"
 # Tasks: 图片、视频与视频流人脸车牌脱敏
 
 **Input**: `specs/001-media-redaction/` 下的设计文档。
-**Prerequisites**: [plan.md](plan.md)、[spec.md](spec.md)、[research.md](research.md)、[data-model.md](data-model.md)、[contracts/rest-api.md](contracts/rest-api.md)、[quickstart.md](quickstart.md)。
+**Prerequisites**: [plan.md](plan.md)、[spec.md](spec.md)、[data-model.md](data-model.md)、[contracts/rest-api.md](contracts/rest-api.md)、[quickstart.md](quickstart.md)。
 **Tests**: 依据宪章第五原则及规格验收场景生成针对性测试。先写失败用例，再实现；真实模型、真实队列和媒体验证不能用 mock 替代。测试环境缺失必须报告阻塞，不能将跳过记作通过。
 **Organization**: 先完成公共基础，再按 US1 图片、US2 视频、US3 视频流交付。已完成项按实际验证标记，阻塞及局部结果见 [validation/gates.md](validation/gates.md)。
 
@@ -43,7 +43,7 @@ description: "媒体人脸与车牌脱敏的可执行任务清单"
 - [X] T006 [P] 在 tests/integration/test_taskiq_probe.py 验证锁定版本的手动 ACK、并发/预取限制及重复投递，验证 Lua 原子 XACK+XDEL 和限长入队不会遗留已确认 entry 或裁掉未确认消息，证据写入 specs/001-media-redaction/validation/queue-probe.md。
 - [X] T007 [P] 在 tests/integration/test_media_probe.py 验证 PyAV H.264 编码、AAC remux、无音轨、PTS/DTS换算和丢帧时间线，使用 ffprobe 比较输入输出并记录到 specs/001-media-redaction/validation/media-probe.md；不得只以“能播放”判定通过。
 - [X] T008 [P] 在 tests/integration/test_publisher_probe.py 及其专用 tests/fixtures/publisher_probe.py 验证 MediaMTX 回调/session撤销，覆盖已批准尚未建立的发布连接、旧worker失去Redis但仍连媒体服务、旧代次重连及停止竞争；记录具体API调用与证据到 specs/001-media-redaction/validation/publisher-probe.md。
-- [X] T009 汇总 T005–T008 到 specs/001-media-redaction/validation/gates.md，明确每项通过/失败及证据；仅全部通过后继续公共业务实现。若发布接管不能证明可靠，修订 specs/001-media-redaction/plan.md、research.md 和受影响契约，再重跑对应验证，不降低 FR-010 或把404/暂时空路径当作会话已消失。
+- [X] T009 汇总 T005–T008 到 specs/001-media-redaction/validation/gates.md，明确每项通过/失败及证据；仅全部通过后继续公共业务实现。若发布接管不能证明可靠，修订 specs/001-media-redaction/plan.md 和受影响契约，再重跑对应验证，不降低 FR-010 或把404/暂时空路径当作会话已消失。
 
 ### 公共基础（T009 通过后）
 

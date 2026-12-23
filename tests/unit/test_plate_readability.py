@@ -136,7 +136,33 @@ def test_proposal_uses_current_original_gray_and_restores_small_clear_plate_imme
     assert redactor.detection_stats['proposal_rechecks'] == 1
 
 
-def test_nested_local_quality_confirmation_keeps_original_coordinates(monkeypatch):
+@pytest.mark.parametrize('box,has_helper,rechecks', [
+    ((0, 20, 39, 31), True, 1),     # Clipped evidence is inconclusive.
+    ((0, 20, 39, 31), False, 0),    # Legacy detectors use the 12-pixel cutoff.
+    ((40, 20, 110, 50), True, 0),   # Large but featureless.
+    ((40, 20, 110, 50), False, 1),
+])
+def test_flow_proposal_uses_available_gray_or_legacy_size_gate(box, has_helper, rechecks):
+    from types import SimpleNamespace
+    from vision_shield.detection import Detection
+    from vision_shield.detection.plate_readability import needs_plate_work
+    from vision_shield.redaction import FrameRedactor
+
+    detector = SimpleNamespace(detect_regions=lambda pixels: [],
+                               plate_proposals=lambda pixels: [Detection('plate', box, .2)])
+    if has_helper:
+        detector.plate_needs_work = needs_plate_work
+    redactor = FrameRedactor(detector, detection_interval=3, tracking='flow', debug=True)
+    gray = np.full((80, 160), 30, np.uint8)
+    pixels = SimpleNamespace(shape=(80, 160, 3))
+    thumbnail = np.zeros((36, 64, 3), np.float32)
+    for moment in (0., .04):
+        assert redactor.regions(pixels, moment, thumbnail=thumbnail, gray=gray) == []
+    assert redactor.detection_stats['proposal_rechecks'] == rechecks
+
+
+@pytest.mark.parametrize('use_gray', [False, True])
+def test_nested_local_quality_confirmation_keeps_original_coordinates(monkeypatch, use_gray):
     from types import SimpleNamespace
     from vision_shield.detection import Detection
     from vision_shield.detection.quality import Detector
@@ -155,5 +181,14 @@ def test_nested_local_quality_confirmation_keeps_original_coordinates(monkeypatc
 
     detector.primary = SimpleNamespace(candidates=candidates)
     detector.detail = SimpleNamespace(candidates=lambda *a, **kw: [])
-    monkeypatch.setattr(detector, '_confirmed', lambda *a: pytest.fail('Blurred original must not be reconfirmed'))
-    assert FrameRedactor(detector)._recheck(rgb, box, 'plate') is None
+    calls = []
+    monkeypatch.setattr(detector, '_confirmed', lambda *a: calls.append(a) or False)
+    redactor = FrameRedactor(detector)
+    if use_gray:
+        rgb = np.random.default_rng(0).integers(0, 256, rgb.shape, np.uint8)
+    assert redactor._recheck(rgb, box, 'plate', gray if use_gray else None) is None
+    assert not calls
+    if use_gray:
+        clear, _ = plate_frame()
+        redactor._recheck(rgb, box, 'plate', clear)
+        assert calls

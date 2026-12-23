@@ -1,4 +1,4 @@
-# 补充车牌执行成本与下一候选条件（2026-10-25）
+# 补充车牌执行成本（2026-10-25）
 
 以下设备基线取自原路径 `e83e898` / `exp-20261025-a-shared-mask-index-rollback-01`。
 当前服务器为 `ed8c26a` / `exp-20261025-a-plate-readable-work-01`，原图规则已减少主/补车牌调用，
@@ -41,20 +41,6 @@ profiler 结束同步。不能统计整份 trace 的全部 kernel/API 后归给�
 
 证据在 `data/validation/route-a-detail-plate-execution-20261025-01/baseline-device/`，
 包括六份原始 trace、完整输出、verification.json；API 归属统计另存 scoped-api-investigation.json。
-
-## 下一项优先核对固定形状执行复用
-
-在不改变权重、FP32 精度、模型调用/视图合批/质量规则的前提下，先评估 HyperLPR 的固定形状
-I/O 与执行图复用，目标是主机发射及逐次小拷贝提交成本，不预设所有等待都可消除。
-这是 320×320、现有 batch 1/2 的独立补车牌模型，与此前 160px 主人脸图、EgoBlur 骨干冻结不同；
-407 个 kernel 和小拷贝的设备证据是新的条件，不原样重试先前无收益的主模型方案。
-
-按 [ORT CUDA Graph 官方限制](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#using-cuda-graphs-preview)，
-须确认算子分配、固定输入输出形状及地址，并保证同一 session 不并发运行。
-此前已复现运行中首次捕获与并行补检冲突，因此若进入原型，捕获须在初始化期间完成，
-不能将第一次捕获放进业务帧；冷启动增加、额外显存及非 Tensor 输入调用契约也必须核验。
-先用原始 FP32 和批次，确认 GPU 图实际 replay、完整输出/计数/媒体一致，再做普通混合对照。
-这不改变两个文件任务的实际 GPU 并发，不借流优先级或顺序处理实现收益。
 
 ## 精度转换只做静态资格检查
 

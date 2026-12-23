@@ -50,7 +50,6 @@ FastAPI 负责接入、状态和文件结果；Taskiq 文件与流两个 worker 
 specs/001-media-redaction/
 ├── spec.md
 ├── plan.md
-├── research.md
 ├── data-model.md
 ├── quickstart.md
 ├── contracts/rest-api.md

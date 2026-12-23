@@ -107,6 +107,20 @@ def test_invalid_sample_evidence_is_rejected(change):
     assert evaluate(rows)['attempts'][0]['evidence_errors']
 
 
+@pytest.mark.parametrize("tail, passes", [(5., True), (5.0001, False)])
+def test_latency_gate_checks_p99_independently_when_p95_is_at_limit(tail, passes):
+    row = observation(count=100)
+    for index, sample in enumerate(row['task']['stats']['stream']['recent_outputs']):
+        delay = 2. if index < 97 else tail
+        sample['latency_seconds'] = delay
+        sample['encoded_monotonic'] = sample['received_monotonic'] + delay
+    result = evaluate([row])['attempts'][0]
+    assert result['evidence_errors'] == []
+    assert result['latency_seconds']['p95'] == 2.
+    assert result['latency_seconds']['p99'] == tail
+    assert result['latency_thresholds_met'] is passes
+
+
 def test_latency_above_threshold_is_not_rounded_down():
     row = observation(count=100)
     for sample in row['task']['stats']['stream']['recent_outputs']:

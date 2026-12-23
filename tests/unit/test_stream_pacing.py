@@ -83,6 +83,31 @@ def test_normal_timer_oversleep_does_not_accumulate_latency():
     assert min(b - a for a, b in zip(released, released[1:])) >= 1 / 30 - 1e-9
 
 
+def test_irregular_pts_after_stalls_keep_the_plan_and_report_each_release():
+    clock = Clock()
+    pacer = StreamPacer(clock, clock=clock)
+    events = []
+    pacer.observer = events.append
+    moment = Fraction(0)
+    assert pacer.wait(moment)
+    plan = actual = 0.
+    for ticks in [3600, 5, 0, -6, 90000, 3600] * 50:
+        if ticks == 5:
+            clock.now += 1
+        moment += Fraction(ticks, 90000)
+        interval = min(.5, max(0., ticks / 90000))
+        plan += interval
+        due = max(plan, actual + interval / 2)
+        entered = clock.now
+        assert pacer.wait(moment)
+        actual = max(entered, due)
+        assert clock.now == pytest.approx(actual, abs=1e-9)
+        assert events[-1]["media_due"] == pytest.approx(plan, abs=1e-9)
+        assert events[-1]["actual_wait_seconds"] == pytest.approx(actual - entered, abs=1e-9)
+        assert events[-1]["rebased"] is False
+    assert len(events) == 301
+
+
 def test_late_release_keeps_planned_due_and_bounds_subsequent_catchup():
     clock = Clock()
     pacer = StreamPacer(clock, clock=clock)

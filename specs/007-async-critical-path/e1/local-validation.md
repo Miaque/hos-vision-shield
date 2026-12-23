@@ -2,29 +2,6 @@
 
 基线：`21bd631d5a3d02de052974b57f73428560944804`，本地独立分支`feature/stream-e1-no-rebase`。本候选不包含模型关键路径观测或优化，没有部署、push、main或已有tag修改。
 
-## 唯一应用变量
-
-只删除`media/stream_pacing.py`中：
-
-```python
-rebased = due < checked_at - interval / 2
-if rebased:
-    due = self.clock()
-```
-
-实际due仍为`max(previous_release + interval, previous_actual + interval / 2)`；相邻正常40ms媒体时钟仍保留20ms防突发下限；单次媒体间隔限幅.5s，停止事件仍可打断。E0观测中的`rebased`显式为false；原PTS、音频修复、前视补遮、队列、编解码配置及任务生命周期均未改。
-
-新回归先在基线失败：迟到1秒后的`previous_release`被重设为1.0，预期保留.04；E1通过，后续快帧只等到1.020而非1.040。没有关闭全部节奏等待。
-
-## 政策测试的必要变化
-
-- 原场景切换/2秒停顿用例要求之后每帧至少完整1/15秒；它锁定了旧重设政策。E1只在存在停顿时改为至少1/30秒，仍验证全部40帧、原PTS与前视补遮mask一致；无停顿时完整1/15秒断言保留。
-- 原E0等待例子的rebase=1、条件新增等待.04s，改为E1的rebase=0及新增等待0，保留观测开/关决策一致和防突发等待.015s断言。
-- 固定旧版本与新版本逐次相同的回归，改为新版本观测开/关逐次相同、请求等待总量不多于旧版本及实际释放不早于due。它不再宣称E1政策与旧政策完全等价。
-- 新增等待进行中停止的真实Event/Thread检查，要求停止返回false，不推进未发出帧的媒体时钟。
-
-上述变化只调整明确要求改变的发布政策断言，没有删除PTS、帧序、遮罩、音频或停止保护。
-
 ## 真实媒体链验收
 
 新集成测试`tests/integration/test_e1_pacing_media.py`使用同一100帧H264、25FPS、8kHz AAC素材、真实`process_stream`、真实`PlateLookahead`、编码、RTSP/TCP peer及独立解码接收。

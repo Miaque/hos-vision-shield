@@ -1,0 +1,2 @@
+Keep changes scoped to the request. Flag unresolved tradeoffs.
+Readability limits extra confirmation and proposal escalation only. Preserve direct and corroborated masks, face work, pending evidence and initial recovery for padded tracks. Judge each raw candidate on current original pixels, including nested resized crops. Reuse available gray, avoid extra device downloads. Keep uncertain and newly clear small plates eligible.
